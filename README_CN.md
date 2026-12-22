@@ -30,6 +30,7 @@
 - **常驻进程支持 Windows 代码页之外的模型路径。** Tela 的 DLL 会把模型路径转回窄字符串用于缓存标识和错误文本，遇到系统 ANSI 代码页无法表示的字符（例如英文 Windows 上的中文目录，或任何位置的 emoji）会失败（Win32 错误 1113）；插件以前直接报 `cannot represent the … path in the current ANSI code page`。现在这类路径会以同一文件的 ASCII 别名交给 Tela：卷保留 8.3 短名时用短名，否则在 `<盘符>:\MieTelaAlias`（或 `%ProgramData%`、`%LOCALAPPDATA%`、`%TEMP%`）建硬链接，仅目录含非 ASCII 字符时则对其目录建 junction。不复制、不移动文件；别名记录在旁边的 `manifest.json`，模型删除后自动清理。代码页能表示的路径、`tela render` 命令行节点和 Linux 不受影响。无法建立别名时，错误信息列出尝试过的方式。详见[模型文件](#模型文件)。尚未用真实 DLL 实测（待实测）。
 - **列出残留的 Tela 进程，但绝不自动结束。** ComfyUI 崩溃后残留的 `tela.exe` 渲染进程或常驻进程（`python latent_worker.py --worker`）会继续占用显存。**Tela Check Runtime** 现在列出不是本次 ComfyUI 会话启动的 Tela 进程，显示启动时间和 NVIDIA 驱动报告的显存占用（如有），并为每一项提供 **End process** 按钮。按钮需连点两次，只能在服务器本机的浏览器中使用，服务端结束前会重新核对进程 ID 和启动时间。本会话自己的进程（常驻 worker、进行中的渲染）标记为已占用，不能在此结束。详见[确认采样实际使用的运行时](#确认采样实际使用的运行时)。尚未用真实残留进程实测（待实测）。
 - **V2 采样器新增 Output Mode `video_file`。** 末尾新增控件 **Output Mode**（默认 `images`，可选 `video_file`）和末尾新增输出 **Video File**。选择 `video_file` 时，Tela 常驻进程把解码后的帧每 8 帧一组直接送入 ffmpeg，连同生成的音频写成 MP4（libx264，CRF 取自 **Video Quality**，`yuv420p`、BT.709、AAC 192k、`+faststart`）；帧不再变成 IMAGE 张量，1080p、480 帧的片段约省下 12 GB 主机内存和 npz 往返。串入 **Tela Video Encoding Options** 可选 `h264_nvenc` 或 libx264 预设，该节点在此模式下不再对 H3 采样器报错。仅支持 **Start From** 为 `empty latent`（单段与原生 M+N）；二采沿用 `images`，因为 Tela 的回放只返回潜变量并由 ComfyUI 解码。`video_file` 模式下 IMAGE 输出被阻断，`images` 模式下 Video File 输出被阻断。旧工作流按 `images` 加载。需要 ffmpeg（见 Check Runtime）。GPU 行为待实测。
+- **ARM64 / DGX Spark 自行编译说明。** [使用本地运行时](#使用本地运行时)新增一节，说明如何在 aarch64 上编译上游运行时并用 Choose tela 或 `TELA_EXECUTABLE` 接入。仅文档，插件不提供构建脚本，ARM64 硬件尚未验证（待实测）。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -667,6 +668,17 @@ ComfyUI 的「卸载所有模型和缓存」也会释放 Tela，当前工作流�
 无桌面环境或 Linux 缺少 Tk 时，在启动 ComfyUI 前设置 `TELA_EXECUTABLE` 指向可执行文件。这个环境变量优先于按钮选择。手动指定期间请自行更新运行时。
 
 **ARM64 等架构仅支持尝试手动指定**。需要 Windows 或 Linux 下与本机 Python 进程架构匹配的原生库，以及清单认可的 Tela 版本和 ABI。自动安装仅提供 x86_64 包。ARM64 尚未实机验证。Windows 版 0.5.25 和 0.5.26 只需 `tela.dll` 作为 H3 引擎库，无需另找 `h3.dll`。
+
+#### 在 ARM64 / DGX Spark 上自行编译 Tela
+
+插件不提供 ARM64 构建脚本。按上游源码编译运行时，再作为本地运行时接入：
+
+1. 按 [Tela README](https://github.com/sfumato-ai/tela#readme) 的 *Build from source* 一节操作：CUDA Toolkit 12.8 及以上、CMake 3.28 及以上、Ninja、g++-13 或 g++-15。检出 [runtime_release.json](runtime_release.json) 中某个版本对应的 tag（例如 `v0.5.26`），用 `-DCMAKE_CUDA_ARCHITECTURES=native` 配置（DGX Spark 上得到 `sm_121`），再用 `cmake --install build --prefix <目录>` 安装。
+2. 安装目录须同时保留 `bin/tela`、`lib/libtela.so`（旧版本为 `lib/libh3.so`）和 `assets/qwen2-tokenizer`。插件通过 `tela doctor --json` 读取版本与 ABI，并加载可执行文件旁的库。
+3. 在服务器桌面用 **Update Tela → Choose tela** 选择它，或在启动 ComfyUI 前设置 `TELA_EXECUTABLE=<目录>/bin/tela`。运行 **Check Runtime**：版本与 ABI 须在插件能力表内，GPU 检查须通过。
+4. 运行 ComfyUI 的 Python 进程也必须是 aarch64，因为常驻进程用 ctypes 加载该库。
+
+尚未在 ARM64 硬件上验证（待实测）。本文所有 GPU 验收结果均在 x86_64 上记录。
 
 ## 检查和安装 FFmpeg
 
