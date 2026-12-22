@@ -14,6 +14,7 @@ from .sampler_node import (
     parse_gpu_limit,
     model_weight_inputs, persona_pack_input, ref2va_frame_inputs, residency_input, sample_h3, sampler_output_ports,
 )
+from .window_prompts import MAIN_PROMPT_MODES, split_window_prompts
 
 TelaModel = io.Custom("MIE_TELA_MODEL")
 TelaOptions = io.Custom("MIE_TELA_OPTIONS")
@@ -358,6 +359,25 @@ class TelaWindowSettings(io.ComfyNode):
         windows = dict(window_frames=window_frames, window_overlap=window_overlap,
                        window_blend=window_blend, window_rope=window_rope)
         return io.NodeOutput({**(options or {}), "force_single_pass": force_single_pass, "window_settings": windows})
+
+
+class TelaWindowPrompts(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return settings_schema("MieTelaWindowPrompts", "Tela Window Prompts", [
+            io.String.Input("prompts", display_name="Window Prompts", multiline=True, default="",
+                            tooltip="One paragraph per context window, separated by blank lines. Tela encodes paragraph "
+                                    "k for window k and repeats the last one for any remaining windows."),
+            io.Combo.Input("main_prompt", display_name="Main Prompt", options=list(MAIN_PROMPT_MODES), default="prefix",
+                           tooltip="prefix puts the sampler's prompt before each paragraph; ignore sends the paragraphs alone."),
+        ])
+
+    @classmethod
+    def execute(cls, prompts="", main_prompt="prefix", options=None):
+        beats = split_window_prompts(prompts)
+        if main_prompt not in MAIN_PROMPT_MODES:
+            raise ValueError("Main Prompt must be prefix or ignore.")
+        return io.NodeOutput({**(options or {}), "window_prompts": {"beats": beats, "main_prompt": main_prompt}})
 
 
 class TelaSpectralSettings(io.ComfyNode):

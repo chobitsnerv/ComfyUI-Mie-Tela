@@ -22,7 +22,7 @@
 
 ## 更新历史
 
-### 未发布 · 内存不足重试、资源观测、引擎提示、非 ASCII 路径、残留进程、视频文件输出与 AV latent 文件
+### 未发布 · 内存不足重试、资源观测、引擎提示、非 ASCII 路径、残留进程、视频文件输出、AV latent 文件与分窗提示词
 
 - **Retry After Out Of Memory**（默认开启，**Tela Runtime Settings** 的高级选项）。Tela 报告显存或主机内存不足时，插件会再运行一次该任务：卸载全部 ComfyUI 模型、关闭实时预览。显存不足时 **VRAM Budget** 减 512 MiB（`auto` 预算改为卸载后的空闲显存减 512 MiB，不低于 2 GiB）；主机内存不足时改为关闭 **Preload Codecs**，因为 Tela 的 `--ram-budget` 是上限，Tela 自己的报错要求调高而不是调低。覆盖 H3 常驻进程、一次性原生进程和 `tela render` 命令行节点（Ideogram、Viggle、放大器、RefVSR、H3 Image、V1 渲染器）；Create RefMod 不变。控制台记录收紧后的方案，第一次尝试的日志保留为 `*.attempt1.log`，第二次失败的报错会注明已重试。预算收紧可能让 Tela 对片段分窗，需要输出与原方案完全一致时请关闭该开关。已保存的工作流加载后开关为开。尚未在 GPU 上实测（待实测）。
 - **资源观测。** Tela 进程运行期间，插件每半秒采样一次该 GPU 的空闲显存和主机空闲内存，按进度阶段（encode、sample、decode；命令行节点不报告阶段时记为 `render`）保留最低值。任务结束后控制台打印 `Resource minima for …`，列出最紧张的阶段，日志里有 Tela 自己的 `peak_vram` 时一并给出；**Tela Check Runtime** 新增 `Recent renders` 一行，列出本次 ComfyUI 会话最近三次渲染，JSON 结果保留最近十次。采样来自 ComfyUI 进程（`torch.cuda.mem_get_info`、`psutil`），因此包含 ComfyUI 自己的模型；渲染本身不受影响。当 Tela 的分窗计划与请求不符时控制台也会提醒，例如 **Force Single Pass** 的片段因超出 **VRAM Budget** 被 Tela 自动分窗，或手动窗口帧数被取整到 Tela 的潜变量网格（17k+5 帧）。节点无改动。GPU 行为待实测。
@@ -32,6 +32,7 @@
 - **V2 采样器新增 Output Mode `video_file`。** 末尾新增控件 **Output Mode**（默认 `images`，可选 `video_file`）和末尾新增输出 **Video File**。选择 `video_file` 时，Tela 常驻进程把解码后的帧每 8 帧一组直接送入 ffmpeg，连同生成的音频写成 MP4（libx264，CRF 取自 **Video Quality**，`yuv420p`、BT.709、AAC 192k、`+faststart`）；帧不再变成 IMAGE 张量，1080p、480 帧的片段约省下 12 GB 主机内存和 npz 往返。串入 **Tela Video Encoding Options** 可选 `h264_nvenc` 或 libx264 预设，该节点在此模式下不再对 H3 采样器报错。仅支持 **Start From** 为 `empty latent`（单段与原生 M+N）；二采沿用 `images`，因为 Tela 的回放只返回潜变量并由 ComfyUI 解码。`video_file` 模式下 IMAGE 输出被阻断，`images` 模式下 Video File 输出被阻断。旧工作流按 `images` 加载。需要 ffmpeg（见 Check Runtime）。GPU 行为待实测。
 - **ARM64 / DGX Spark 自行编译说明。** [使用本地运行时](#使用本地运行时)新增一节，说明如何在 aarch64 上编译上游运行时并用 Choose tela 或 `TELA_EXECUTABLE` 接入。仅文档，插件不提供构建脚本，ARM64 硬件尚未验证（待实测）。
 - **Tela Save AV Latent 🐑 与 Tela Load AV Latent 🐑。** 把视频 latent（接入 AV Latent 时连同音频 latent）按 Tela 的 `tela_av_latent_v1` 布局存成一个 `.safetensors` 文件到 ComfyUI output，并可读回为 `video_latent` 与 `AV Latent`。同一文件可直接作为 Tela 命令行的 `--canvas`，`tela render --decode=off` 写出的文件也能读取。见[保存后再续接](#保存后再续接)。GPU 待实测。
+- **Tela Window Prompts 🐑。** 给每个上下文窗口单独写一段提示词：空行分段，插件用 Tela 的 ` || ` 分隔符拼接，第 k 段交给第 k 个窗口。**Main Prompt** 选 `prefix` 时把采样器的主提示词放在每段之前，`ignore` 只发送各段。必须同时接入 **Tela Window Settings** 且 Window Frames 大于 0、Force Single Pass 关闭；插件按 Tela 的分窗算法预估窗口数，段数与窗口数不一致时提醒，渲染后若 Tela 未拆分提示词也会提醒。见[分窗提示词](#分窗提示词)与[示例](example_workflows/Tela%20FL2VA%20Window%20Prompts%20V2.json)。GPU 待实测。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -252,6 +253,7 @@ Linux x86_64 下，cu128 和 cu134 的 Tela 0.5.20、0.5.22 现在分别安装�
 | 文生视频 | FL2VA [V2](example_workflows/Tela%20FL2VA%20Sampler%20V2.json) · [V1](example_workflows/Tela%20FL2VA%20Sampler.json) | 留空首尾帧，直接输入提示词。 |
 | 查看采样预览、调整显存预算 | FL2VA 预览 [V2](example_workflows/Tela%20FL2VA%20Preview%20and%20VRAM%20Budget%20V2.json) | 沿用基础示例的 Pika 六步设置，按显卡容量调整显存预算。 |
 | 不经 IMAGE 帧直接保存视频文件 | FL2VA 视频文件 [V2](example_workflows/Tela%20FL2VA%20Video%20File%20V2.json) | 把 **Output Mode** 设为 `video_file`：Tela 常驻进程写出 MP4，**Save Video** 原样保存。需要 ffmpeg。 |
+| 每个上下文窗口单独写提示词 | FL2VA 分窗提示词 [V2](example_workflows/Tela%20FL2VA%20Window%20Prompts%20V2.json) | Window Frames 56、Window Overlap 22 把 124 帧分成三个窗口；**Tela Window Prompts** 里每窗一段，接在共用的主提示词之后。 |
 | 使用 CFG、负面提示词和分层引导 | [Guidance Settings V2](example_workflows/Tela%20Guidance%20Settings%20V2.json) | 基础模型、Euler 20 步、CFG 3、zero-star。 |
 | 图生视频、首尾帧生视频 | [FL2VA V2](example_workflows/Tela%20FL2VA%20Sampler%20V2.json) | 沿用文生视频工作流。将加载的图片接到 **Tela FL2VA References** 的 **First Frame**，需要指定结尾时再接 **Last Frame**。 |
 | 全能参考生视频 | Ref2VA [V2](example_workflows/Tela%20Ref2VA%20Sampler%20V2.json) · [V1](example_workflows/Tela%20Ref2VA%20Sampler.json) | 示例接了两张图、一个引导视频和一条 **Keep Audio** 音轨。换成自己的素材，断开不用的输入，并同步修改提示词中的参考编号。 |
@@ -387,6 +389,7 @@ V2 的选项始终可见。所选功能需要更新的运行时，执行采样�
 | **Tela Spectral Settings** | 将自动或固定的分辨率调度接到 H3 视频或图像节点的 `options`。 |
 | **Tela Native Upscale Settings** | 接到 V2 采样器的 `options`。控制放大模型、倍率、放大前后步数或细化降噪。输出尺寸对齐到 32 的倍数。Tela v0.5.26 起可选 `same_size` 同尺寸精修（不需要放大模型），以及覆盖精修阶段的 `refine_steps` 和 `refine_sampler`。 |
 | **Tela Window Settings** | 一采的窗口长度、重叠帧数、混合模式、RoPE、预热步数、继承帧数和强制单窗。长度和重叠量填 `0` 时由 Tela 决定。`warmup` 和自定义继承帧数需要 Tela v0.5.1 或更新版本。`res_multistep` 分窗时请选择 `pin`。 |
+| **Tela Window Prompts** | 每个上下文窗口一段提示词，空行分段，另有 **Main Prompt**（`prefix` 或 `ignore`）。需要 Window Frames 大于 0 的 **Tela Window Settings**。见[分窗提示词](#分窗提示词)。 |
 | **Tela Preview Settings** | 默认关闭。开启一采预览后可设置间隔、尺寸、动画和解码器。 |
 
 ## 成片调色与柔化
@@ -781,6 +784,10 @@ Tela v0.5.19 已在 Windows V9 通过 FL2VA、Ref2VA、两阶段采样和一采�
 
 **Force Single Pass（强制不分段）** 默认关闭。在 `empty latent` 模式下开启后，Tela 会沿用所选显存预算，在一个窗口内采样整段视频。如果遇到显存不足，可以提高预算、降低分辨率或帧数，或者关闭此选项恢复自动分窗。控制台会显示分窗原因、窗口配置和逐窗提示词编码情况。
 
+### 分窗提示词
+
+当 `--prompt` 文本含 ` || ` 分隔符时，Tela 为每个上下文窗口单独编码一段提示词：第 k 窗读第 k 段，窗口多于段数时最后一段重复，段数多于窗口时多余部分丢弃并给出警告。整段只用一个窗口渲染时，分隔符会连同全文一起作为一条提示词编码。**Tela Window Prompts 🐑** 替你写好这些分段：一窗一段，段落之间空一行（一段可以有多行）。**Main Prompt** 选 `prefix` 时把采样器的主提示词放在每段之前，让共同的场景描述到达每个窗口；`ignore` 只发送各段。把节点和 **Tela Window Settings** 一起串进 V2 采样器或分段采样器的 `options`：Window Frames 必须大于 0 且 Force Single Pass 关闭，只有显式窗口计划能让插件预知 Tela 会用几个窗口。插件复现 Tela 的分窗算法，段数与预计窗口数不同时提醒，渲染结束后若 Tela 没有拆分提示词再次提醒。[分窗提示词示例](example_workflows/Tela%20FL2VA%20Window%20Prompts%20V2.json)在 124 帧上用 Window Frames 56、Window Overlap 22 得到三个窗口，对应三段文字；243 帧配 Window Frames 124、Window Overlap 39 同样是三个窗口。二采（`input latent`）以及图像、放大和 Viggle 节点会拒绝此节点。提示词里仍可使用 `:w` 参考范围语法。
+
 ## 连接多个 LoRA 和参考素材
 
 - **LoRA**。把 **Tela Add LoRA 🐑** 的输出接到 **Tela H3 Models**（V2）或 V1 采样器。在末尾空行继续选文件即可叠加，选 `none` 删除该行，权重设为 `0` 可暂停使用并保留设置。旧工作流仍可通过 `stack` 串联，先应用上游列表，再按本节点从上到下的顺序追加。不用 LoRA 时可留空 `lora_stack`。用 `pika_6` 时选择对应的 Pika FL2VA 或 Ref2VA LoRA。该预设固定为 6 步、降噪 1.0。
@@ -921,6 +928,7 @@ Blackwell 用户还可选 NVFP4 主模型和 NVFP4 AWQ 编码器，加上两份 
 | [H3 小型编码器独立二采 V2](example_workflows/Tela%20H3%20Plato%20Key%20Two%20Stage%20V2.json) | Ref2VA 一采与 FL2VA 独立二采使用同一套未量化 2B 编码器和 Ridge 投影。 |
 | [FL2VA 实时预览和显存预算 V2](example_workflows/Tela%20FL2VA%20Preview%20and%20VRAM%20Budget%20V2.json) | 自定义预算为 7230 MB，把 **Preview Frames** 设为大于 1 可预览动作。 |
 | [FL2VA 视频文件输出 V2](example_workflows/Tela%20FL2VA%20Video%20File%20V2.json) | 沿用 Pika 六步设置，**Output Mode** 为 `video_file`：常驻进程写出带音频的 MP4，Save Video 原样保存（format 与 codec 保持 `auto`）。串入 **Tela Video Encoding Options** 可选 `h264_nvenc`。需要 ffmpeg。 |
+| [FL2VA 分窗提示词 V2](example_workflows/Tela%20FL2VA%20Window%20Prompts%20V2.json) | 124 帧片段，**Tela Window Settings** 设 Window Frames 56、Window Overlap 22 得到三个窗口，**Tela Window Prompts** 用空行分开的三段文字依次交给三个窗口，主提示词前置。 |
 | [Ref2VA 全能参考 V2](example_workflows/Tela%20Ref2VA%20Sampler%20V2.json) | 在一个节点中叠加 Pika 和角色替换 LoRA，接入双图、引导视频，并通过 **Keep Audio** 保留独立音轨。 |
 | [Ref2VA 视频伴音 V2](example_workflows/Tela%20Ref2VA%20Video%20Audio%20V2.json) | 给引导视频搭配一份独立声样，切换仅参考画面和同时参考伴音两种用法。 |
 | [Ref2VA 三路参考音频 V2](example_workflows/Tela%20Ref2VA%20Three%20Audio%20References%20and%20Sampler%20Override%20V2.json) | 使用 `res_multistep`、自定义 SIGMAS 和匹配的 Ref2V 四步 LoRA。 |

@@ -15,7 +15,7 @@ from .backend import (
     H3_FPS, LoRA, MemoryPlan, PreviewMedia, allocate_comfy_task_directory, check_cfg_negative_prompt, executable_features,
     find_executable, find_h3_library,
     make_comfy_progress_callback, manual_runtime_identity, prepare_vram_for_subprocess, reference_frame_indices,
-    run_output_process, run_with_memory_retry, runtime_root, tela_subprocess_env,
+    record_engine_notice, run_output_process, run_with_memory_retry, runtime_root, tela_subprocess_env,
     spectral_wire_options, temporary_inputs, validate_guide_frames, validate_reference_inputs,
 )
 from .install import runtime_features
@@ -131,6 +131,22 @@ def prepare_live_preview(executable, preview_file, preview_settings):
     return settings, preview, preview_media
 
 
+def report_window_prompt_split(log_path, beats, description=None):
+    """Tela logs context_window_prompts only when it split the prompt; without it the separators were encoded."""
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        if line.startswith("context_window_prompts "):
+            logger.info("[Mie-Tela] Tela encoded %d window prompts: %s", beats, line.strip())
+            return
+    message = (f"Tela did not split the {beats} window prompts: the clip rendered as a single context window and the "
+               "whole text, `||` separators included, was encoded as one prompt. Lower Window Frames or lengthen the clip.")
+    record_engine_notice("warning", message, job=description, log_path=log_path, source="plugin")
+    logger.warning("[Mie-Tela] %s", message)
+
+
 def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, knots, loras,
                     images, reference_video, reference_audio, first=None, last=None, *, preview=False,
                     video_shift=12.0, audio_mode="generate", text_encoder="auto", video_vae="auto", audio_vae="auto",
@@ -139,7 +155,7 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
                     window_settings=None, strict_runtime_options=False, pins=(), refmods=(),
                     residency_policy=AUTOMATIC, native_upscale=None, return_audio_latent=False, host_options=None,
                     cfg=1.0, negative_prompt="", include_guide_audio=True, keep_comfy_models=False,
-                    retry_on_oom=True, video_file=None):
+                    retry_on_oom=True, video_file=None, window_beats=0):
     """Render one H3 clip natively. Returns (latent, audio, frames): frames is the decoded IMAGE tensor when
     preview is set, the Path of the encoded file when video_file (codec, preset, crf) is given, else None."""
     executable = find_executable()
@@ -279,6 +295,8 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
 
             run_with_memory_retry(attempt, plan, enabled=retry_on_oom, model_management=model_management,
                                   log_path=output.with_suffix(".log"), description=description)
+            if window_beats:
+                report_window_prompt_split(output.with_suffix(".log"), window_beats, description)
             with np.load(output, allow_pickle=False) as data:
                 latent = {"samples": torch.from_numpy(data["latent"]).unsqueeze(0)}
                 if "audio_latent" in data:

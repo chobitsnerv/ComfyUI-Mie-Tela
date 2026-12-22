@@ -13,7 +13,10 @@ import torch
 from comfy_api.latest import InputImpl, Types, io
 from comfy_execution.graph_utils import ExecutionBlocker
 
-from .backend import H3_FPS, find_executable, manual_runtime_identity, sampler_generation_audio, validate_reference_inputs
+from .backend import (
+    H3_FPS, find_executable, manual_runtime_identity, record_engine_notice, sampler_generation_audio,
+    validate_reference_inputs,
+)
 from .install import runtime_features
 from .latent_node import generate_latent, video_at_h3_fps
 from .nodes import (
@@ -23,6 +26,7 @@ from .nodes import (
 from .persona_pack import named_pack
 from .refine_node import refine_latent
 from .residency import AUTOMATIC, POLICIES, normalize_residency
+from .window_prompts import check_window_prompts, compose_prompt
 from .latent_worker import NATIVE_TAEH3, PREVIEW_DEFAULTS, TAEH3_NAME, UPGRADE_TELA_HINT
 from .refine_request import (
     AUDIO_SHIFT, align_audio_latent, fit_audio_to_frames, sampling_profile, silent_audio,
@@ -492,7 +496,7 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
               cfg=1.0, negative_prompt="", guidance="linear", slg="off", spectral=None, refmod_entries=(),
               step_cache=None, video_codec=None, video_preset=None, strict_fastpath="default",
               include_guide_audio=None, plato_key=None, keep_comfy_models=False, retry_on_oom=True,
-              output_mode=None, video_crf=17):
+              output_mode=None, video_crf=17, window_prompts=None):
     if output_mode not in (None, "images", "video_file"):
         raise ValueError("Output Mode must be images or video_file.")
     video_file = output_mode == "video_file"
@@ -530,6 +534,20 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
         raise ValueError("Connect the masked latent to a sampler with Start From set to input latent.")
     geometry = video_geometry(video)
     frames = geometry[2]
+    window_beats = 0
+    if window_prompts:
+        if start_from != "empty latent":
+            raise ValueError("Tela Window Prompts applies to generation with Start From set to empty latent. "
+                             "Refinement replays the input latent with the main prompt only.")
+        beats = window_prompts["beats"]
+        mismatch = check_window_prompts(beats, frames, window_settings, force_single_pass)
+        if mismatch:
+            record_engine_notice("warning", mismatch, source="plugin")
+            logger.warning("[Mie-Tela] %s", mismatch)
+        prompt = compose_prompt(prompt, beats, window_prompts.get("main_prompt", "prefix"))
+        window_beats = len(beats)
+        logger.info("[Mie-Tela] Window prompts: %d paragraphs for Window Frames %s on %d frames",
+                    window_beats, window_settings["window_frames"], frames)
     frame_pins = tuple(frame_pins or ())
     if frame_pins:
         if model_type != "Ref2VA" or start_from != "empty latent":
@@ -676,7 +694,7 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
             host_options=host_options, cfg=cfg, negative_prompt=negative_prompt,
             pins=pins, refmods=refmods, residency_policy=residency_policy, native_upscale=native_upscale,
             return_audio_latent=return_images, keep_comfy_models=bool(keep_comfy_models),
-            retry_on_oom=bool(retry_on_oom),
+            retry_on_oom=bool(retry_on_oom), window_beats=window_beats,
         )
         generated_audio = latent.pop("generated_audio", None)
         if isinstance(images, Path):

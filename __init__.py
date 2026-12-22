@@ -23,7 +23,7 @@ from .sampler_v2 import (
     TelaNativeUpscaleSettings, TelaSpectralSettings,
     TelaRuntimeSettingsV2, TelaRef2VAFramePinsV2,
     TelaFL2VAReferences, TelaFL2VASamplerV2, TelaGuidanceSettings, TelaH3Models, TelaPreviewSettings, TelaRef2VAFramePins, TelaRef2VAReferences, TelaRef2VAReferencesV2,
-    TelaJoinH3Segments, TelaPrepareContinuation, TelaRef2VASamplerV2, TelaRef2VATailPins, TelaRuntimeSettings, TelaWindowSettings,
+    TelaJoinH3Segments, TelaPrepareContinuation, TelaRef2VASamplerV2, TelaRef2VATailPins, TelaRuntimeSettings, TelaWindowPrompts, TelaWindowSettings,
 )
 
 from .refmod_options import TelaRefModOptions, register_refmods
@@ -54,7 +54,7 @@ class TelaExtension(ComfyExtension):
                 TelaRender, TelaH3Sampler, TelaPikaLatent, TelaRefineLatent, TelaImage,
                 TelaFL2VASamplerV2, TelaRef2VASamplerV2, TelaH3Models,
                 TelaRuntimeSettingsV2, TelaUpscalerOptionsV2, TelaRef2VAFramePinsV2,
-                TelaRuntimeSettings, TelaWindowSettings, TelaPreviewSettings, TelaGuidanceSettings, TelaSpectralSettings,
+                TelaRuntimeSettings, TelaWindowSettings, TelaWindowPrompts, TelaPreviewSettings, TelaGuidanceSettings, TelaSpectralSettings,
                 TelaFL2VAReferences, TelaRefModOptions, TelaCreateRefMod,
                 TelaStepCacheSettings, TelaIdeogramCanvasV2, TelaRefVSRSettings, TelaRefVSRVideo, TelaVideoEncodingOptions,
                 TelaRef2VAReferencesV2, TelaRef2VAReferences, TelaRef2VAFramePins, TelaRef2VATailPins, TelaJoinH3Segments,
