@@ -1009,6 +1009,8 @@ def probe_tela_runtime(executable: Path):
     gpu = report.get("gpu") or {}
     if not isinstance(gpu, dict) or gpu.get("ok") is not True:
         raise RuntimeError("Tela started, but it could not initialize an NVIDIA CUDA device.")
+    if gpu.get("kernel_image_ok") is False:
+        raise RuntimeError(kernel_image_message(gpu))
     library = find_h3_library(executable)
     worker = Path(__file__).resolve().with_name("latent_worker.py")
     try:
@@ -1026,7 +1028,35 @@ def probe_tela_runtime(executable: Path):
     if abi != native_abi:
         raise RuntimeError(f"Tela CLI reports H3 ABI {abi}, but library {library} reports ABI {native_abi}.")
     version = report.get("version") or read_cli_version(executable, abi, diagnostic_env, flags)
-    return {**gpu, "abi_version": abi, "version": version, "library": str(library)}
+    host = report.get("host") if isinstance(report.get("host"), dict) else {}
+    media = report.get("media") if isinstance(report.get("media"), dict) else {}
+    return {**gpu, "abi_version": abi, "version": version, "library": str(library),
+            "host": {key: host[key] for key in ("os", "ram_total_mb", "ram_avail_mb") if key in host},
+            "tools": {key: media[key] for key in ("ffmpeg", "ffprobe", "version") if key in media}}
+
+
+def kernel_image_message(gpu):
+    """Tela's doctor found the GPU, but this build's CUDA kernels cannot run on it (gpu.kernel_image_ok false).
+
+    Without this gate the check reports CUDA as initialized and the first render fails with a bare CUDA error."""
+    name = gpu.get("name") or "the GPU"
+    error = gpu.get("kernel_image_error") or gpu.get("support") or "unknown error"
+    if error == "cudaErrorInsufficientDriver":
+        hint = ("The NVIDIA driver is older than this Tela build's CUDA runtime: update the driver, or choose the "
+                "cu128 build in Update Tela.")
+    elif "no_kernel_image" in (error, gpu.get("support")):
+        hint = ("This Tela build ships no kernels for this GPU architecture: choose another CUDA build in Update "
+                "Tela or a Tela release that supports the GPU.")
+    else:
+        hint = "Check the NVIDIA driver and the CUDA build selected in Update Tela."
+    return f"Tela found {name}, but its CUDA kernel image does not run on this GPU and driver ({error}). {hint}"
+
+
+def format_cuda_version(value):
+    """Tela doctor's integer CUDA versions (12080 -> 12.8), empty for unknown."""
+    if type(value) is not int or value <= 0:
+        return ""
+    return f"{value // 1000}.{value % 1000 // 10}"
 
 
 def read_cli_version(executable, abi, env, flags):

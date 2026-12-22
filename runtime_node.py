@@ -19,8 +19,8 @@ from server import PromptServer
 
 from .backend import (
     describe_engine_notices, describe_resource_history, engine_notices, external_runtime, find_h3_library,
-    manual_runtime_identity, probe_tela_runtime, require_approved_executable, resolve_runtime, resource_history,
-    runtime_cache_key, runtime_root,
+    format_cuda_version, manual_runtime_identity, probe_tela_runtime, require_approved_executable, resolve_runtime,
+    resource_history, runtime_cache_key, runtime_root,
 )
 from .install import (
     approved_runtime_releases, cuda_build_error, detect_cuda_driver_version, format_cuda_driver_version,
@@ -86,6 +86,11 @@ def external_source(root, release):
 
 def management_blocker(release):
     return external_notice(external_source(Path(__file__).resolve().parent, release))
+
+
+# The facts of Tela's doctor --json gpu block that Check Runtime hands to the panel and the API.
+DOCTOR_GPU_KEYS = ("name", "cc", "support", "kernel_image_ok", "kernel_image_error", "vram_free_mb", "vram_total_mb",
+                   "driver_version", "runtime_version", "unified")
 
 
 def check_runtime_status(on_progress=None):
@@ -163,12 +168,21 @@ def _check_engine(on_progress=None):
             build = builds.pop()
     if build:
         version += f" ({build})"
+    cuda = ""
+    if driver := format_cuda_version(gpu.get("driver_version")):
+        cuda = f" · CUDA driver {driver} / runtime {format_cuda_version(gpu.get('runtime_version')) or '?'}"
     lines = [f"Runtime ready: {executable}", summary,
-             f"Tela {version} · H3 ABI {gpu['abi_version']} · CUDA initialized.",
-             f"H3 library: {gpu['library']}", describe_worker_statistics(), describe_resource_history(),
-             describe_engine_notices()]
+             f"Tela {version} · H3 ABI {gpu['abi_version']} · CUDA initialized{cuda}.",
+             f"H3 library: {gpu['library']}"]
+    host = gpu.get("host") or {}
+    if all(isinstance(host.get(key), int) for key in ("ram_avail_mb", "ram_total_mb")) and host["ram_total_mb"]:
+        lines.append(f"Host RAM: {host['ram_avail_mb'] / 1024:.1f} / {host['ram_total_mb'] / 1024:.1f} GiB free "
+                     "(Tela doctor)")
+    lines.extend([describe_worker_statistics(), describe_resource_history(), describe_engine_notices()])
     if gpu.get("support") == "untested":
         lines.append("Tela reports this GPU architecture as untested.")
+    elif gpu.get("support") == "unsupported":
+        lines.append("Tela reports this GPU architecture as unsupported. Renders may fail; see Tela's supported GPUs.")
     notice = external_notice(source)
     lines.append(notice or f"Runtime source: {source}")
     if source == "manual":
@@ -176,7 +190,9 @@ def _check_engine(on_progress=None):
     result = {"runtime_ready": True, "summary": summary, "status": "\n".join(lines), "_executable": executable,
               "source": source, "external": bool(notice), "residency_available": not reason,
               "residency_workers": worker_statistics(), "resource_history": resource_history(),
-              "engine_notices": engine_notices()}
+              "engine_notices": engine_notices(),
+              "doctor": {"gpu": {key: gpu[key] for key in DOCTOR_GPU_KEYS if key in gpu}, "host": host,
+                         "tools": gpu.get("tools") or {}}}
     if build:
         result["active_build"] = build
     if previous := previous_runtime(installed, runtime_selection(runtime_dir)):

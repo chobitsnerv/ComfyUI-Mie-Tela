@@ -35,6 +35,7 @@
 - **Tela Window Prompts 🐑。** 给每个上下文窗口单独写一段提示词：空行分段，插件用 Tela 的 ` || ` 分隔符拼接，第 k 段交给第 k 个窗口。**Main Prompt** 选 `prefix` 时把采样器的主提示词放在每段之前，`ignore` 只发送各段。必须同时接入 **Tela Window Settings** 且 Window Frames 大于 0、Force Single Pass 关闭；插件按 Tela 的分窗算法预估窗口数，段数与窗口数不一致时提醒，渲染后若 Tela 未拆分提示词也会提醒。见[分窗提示词](#分窗提示词)与[示例](example_workflows/Tela%20FL2VA%20Window%20Prompts%20V2.json)。GPU 待实测。
 - **Tela Segment Cache 🐑。** 串进 **Tela Segment Sampler** 的 `options`：每段算完就按 `tela_av_latent_v1` 布局连同解码后的音频写入 `output/mie-tela/segments/<组名>/`，同一请求再次运行时直接读回，多段渲染中断后只需重算未完成的段。键包含模型文件、提示词、采样参数、画布、上一段 latent 和参考素材，不含预算、预览与进程设置。两个 ComfyUI 进程渲染同一段时互相等待。[三段续接示例](example_workflows/Tela%20Segment%20Continuation.json)已加入该节点。见[中断后继续分段渲染](#中断后继续分段渲染)。GPU 待实测。
 - **Tela Dub Video 🐑。** 为已有视频生成音轨。接入 **Tela H3 Models** 和 `VIDEO`：Tela 锁定全部视频 latent，按提示词采样声音，并把源视频流原样复制进输出（`-c:v copy`，AAC 192k），画面不重新编码。输出 `VIDEO` 和 `AUDIO`。走 Tela 命令行，每段视频启动一个进程；对复制视频流无意义的设置会被拒绝并提示。详见[为已有视频配音](#为已有视频配音)和 [Dub Video](example_workflows/Tela%20Dub%20Video.json)。GPU 待实测。
+- **Check Runtime 读取更多 doctor 信息。** 当 `tela doctor --json` 报告找到 GPU 但本构建的 CUDA 内核镜像无法在其上运行（`gpu.kernel_image_ok` 为 false）时，检查直接给出 CUDA 错误名和提示（更新驱动，或在 Update Tela 中换一个 CUDA 构建），不再显示 CUDA 已初始化、到第一次渲染才失败。就绪报告同时列出 doctor 给出的 CUDA 驱动与运行时版本、主机可用内存，标出 `unsupported` 的 GPU 架构，并在 `doctor` 字段中返回这些信息供面板和 API 使用。GPU 待实测。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -721,6 +722,8 @@ Windows 和 Linux 都可以通过 **Update Tela** 选择 CUDA 构建，默认沿
 如果已经下载了清单内的最新归档，可以放到插件根目录并点 **Update Tela**。文件的 SHA-256 和清单匹配后即可安装。清单外的归档原样保留。手动管理也可以解压清单内的官方包，并在启动 ComfyUI 前把 `TELA_EXECUTABLE` 指向其中的可执行文件。
 
 ### 确认采样实际使用的运行时
+
+**Check Runtime 从 Tela 读取什么。** 检查运行 `tela doctor --json`，并据此设置三道门禁：H3 ABI 必须是插件支持的版本、CUDA 设备必须能初始化、本构建的 CUDA 内核镜像必须能在该 GPU 上运行（`gpu.kernel_image_ok`）。内核镜像检查失败时会给出 CUDA 错误名（例如驱动旧于 cu134 运行时时的 `cudaErrorInsufficientDriver`），并提示更新驱动或在 **Update Tela** 中换一个 CUDA 构建。就绪报告显示 GPU 及其可用/总显存、CUDA 驱动与运行时版本、Tela 版本与构建、H3 库、doctor 测得的主机可用内存，以及 Tela 把该 GPU 架构标为 untested 或 unsupported 时的提示。API 结果在 `doctor` 字段中携带同样的数据。
 
 **Check Runtime** 显示采样使用的可执行文件路径。优先使用 `TELA_EXECUTABLE`，其次是按钮指定的本机程序。x86_64 上还会依次查找共享运行时、插件托管的 `.runtime/`、旧版本地目录和系统 `PATH`。共享目录可通过 `TELA_HOME` 指定，也可放在模型库旁的 `tela-runtime/`。例如，根目录的 `active.json` 写入 `{"active":"v0.5.20"}` 时，对应子目录为 `tela-v0.5.20/bin/`。
 

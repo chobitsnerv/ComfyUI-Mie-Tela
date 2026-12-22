@@ -505,5 +505,39 @@ class VramHandoffTest(unittest.TestCase):
         manager.soft_empty_cache.assert_called_once_with()
 
 
+class DoctorReportTest(unittest.TestCase):
+    def probe(self, report):
+        with (patch.object(backend, "find_h3_library", return_value=pathlib.Path("h3.dll")),
+              patch.object(backend.subprocess, "run", side_effect=[Mock(returncode=0, stdout=report),
+                                                                  Mock(returncode=0, stdout="4")])):
+            return backend.probe_tela_runtime(pathlib.Path("tela.exe"))
+
+    def test_kernel_image_failure_is_reported_before_the_first_render(self):
+        gpu = ('{"ok":true,"name":"RTX 5080","support":"supported","kernel_image_ok":false,'
+               '"kernel_image_error":"cudaErrorInsufficientDriver"}')
+        with self.assertRaisesRegex(RuntimeError, r"RTX 5080.*cudaErrorInsufficientDriver.*update the driver"):
+            self.probe('{"version":"0.5.26","abi_version":4,"gpu":' + gpu + "}")
+        gpu = '{"ok":true,"name":"GTX 1080","support":"no_kernel_image","kernel_image_ok":false,"kernel_image_error":""}'
+        with self.assertRaisesRegex(RuntimeError, r"GTX 1080.*no_kernel_image.*no kernels for this GPU architecture"):
+            self.probe('{"version":"0.5.26","abi_version":4,"gpu":' + gpu + "}")
+        # A doctor without the field, as in older Tela releases, keeps the previous behaviour.
+        result = self.probe('{"version":"0.5.20","abi_version":4,"gpu":{"ok":true,"name":"RTX 4090"}}')
+        self.assertEqual((result["name"], result["host"], result["tools"]), ("RTX 4090", {}, {}))
+
+    def test_probe_returns_host_and_tool_facts(self):
+        report = ('{"version":"0.5.26","abi_version":4,"gpu":{"ok":true,"name":"RTX 5080","kernel_image_ok":true,'
+                  '"driver_version":12080,"runtime_version":13000},"host":{"os":"windows","ram_total_mb":65432,'
+                  '"ram_avail_mb":31970,"effective_available_bytes":1},'
+                  '"media":{"ffmpeg":true,"ffprobe":false,"codec_gazer":false,"version":"8.1"}}')
+        result = self.probe(report)
+        self.assertEqual(result["host"], {"os": "windows", "ram_total_mb": 65432, "ram_avail_mb": 31970})
+        self.assertEqual(result["tools"], {"ffmpeg": True, "ffprobe": False, "version": "8.1"})
+        self.assertEqual((result["driver_version"], result["runtime_version"]), (12080, 13000))
+
+    def test_format_cuda_version(self):
+        self.assertEqual([backend.format_cuda_version(v) for v in (12080, 13000, 0, None, "12")],
+                         ["12.8", "13.0", "", "", ""])
+
+
 if __name__ == "__main__":
     unittest.main()

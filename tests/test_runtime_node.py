@@ -3,6 +3,7 @@ import json
 import ntpath
 import os
 import pathlib
+import re
 import posixpath
 import sys
 import threading
@@ -153,6 +154,43 @@ class RuntimeNodeTest(unittest.TestCase):
             self.assertTrue(result["runtime_ready"])
             self.assertFalse(result["residency_available"])
             self.assertIn("memory hook unavailable", result["summary"])
+
+    def test_check_runtime_reports_doctor_facts(self):
+        node = load_plugin_module("runtime_node")
+        residency = load_plugin_module("residency")
+        from comfy import model_management
+        gpu = dict(name="RTX 5080", library="tela.dll", version="0.5.26", abi_version=5, support="unsupported",
+                   vram_free_mb=14950, vram_total_mb=16303, driver_version=12080, runtime_version=13000,
+                   kernel_image_ok=True, host={"os": "windows", "ram_total_mb": 65432, "ram_avail_mb": 31970},
+                   tools={"ffmpeg": True, "ffprobe": True, "version": "8.1"})
+        with (patch.object(node, "resolve_runtime", return_value=(pathlib.Path("tela.exe"), "PATH")),
+              patch.object(node, "_verify_runtime_files"),
+              patch.object(node, "probe_tela_runtime", return_value=gpu),
+              patch.object(model_management, "get_torch_device", return_value=Mock(type="cuda")),
+              patch.object(residency, "_workers", {}),
+              patch.object(residency, "_memory_hook_active", True)):
+            result = node.check_runtime_status()
+        lines = result["status"].splitlines()
+        self.assertTrue(any(re.fullmatch(r"Tela 0\.5\.26.* · H3 ABI 5 · CUDA initialized · CUDA driver 12\.8 / runtime 13\.0\.", line)
+                            for line in lines), lines)
+        self.assertIn("Host RAM: 31.2 / 63.9 GiB free (Tela doctor)", lines)
+        self.assertTrue(any(line.startswith("Tela reports this GPU architecture as unsupported") for line in lines))
+        self.assertIn("14.6 / 15.9 GiB VRAM free", result["summary"])
+        self.assertEqual(result["doctor"]["gpu"]["driver_version"], 12080)
+        self.assertEqual(result["doctor"]["host"]["ram_avail_mb"], 31970)
+        self.assertTrue(result["doctor"]["tools"]["ffmpeg"])
+        # Without the doctor facts the lines stay as before.
+        gpu = dict(name="GPU", library="tela.dll", version="0.5.20", abi_version=5)
+        with (patch.object(node, "resolve_runtime", return_value=(pathlib.Path("tela.exe"), "PATH")),
+              patch.object(node, "_verify_runtime_files"),
+              patch.object(node, "probe_tela_runtime", return_value=gpu),
+              patch.object(model_management, "get_torch_device", return_value=Mock(type="cuda")),
+              patch.object(residency, "_workers", {}),
+              patch.object(residency, "_memory_hook_active", True)):
+            result = node.check_runtime_status()
+        self.assertTrue(any(line.endswith("· H3 ABI 5 · CUDA initialized.") for line in result["status"].splitlines()))
+        self.assertNotIn("Host RAM", result["status"])
+        self.assertEqual(result["doctor"], {"gpu": {"name": "GPU"}, "host": {}, "tools": {}})
 
     def test_imports_cleanly_when_prompt_server_instance_is_none(self):
         runtime_node = load_plugin_module("runtime_node")
