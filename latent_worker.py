@@ -16,6 +16,11 @@ from threading import Thread
 import traceback
 from time import monotonic
 
+try:
+    from .path_alias import ascii_alias
+except ImportError:  # the worker runs as a script, next to this module
+    from path_alias import ascii_alias
+
 
 RGB = c.POINTER(c.c_uint8)
 PCM = c.POINTER(c.c_float)
@@ -580,19 +585,38 @@ WINDOWS_PATH_OPTIONS = {
 }
 
 
-def encode_native_option(option: str) -> bytes:
+def split_path_option(key: str, value: str) -> tuple[str, str]:
+    """(path, rest) of a path option; a LoRA value carries ':strength:mode' after its path."""
+    if key == "lora":
+        parts = value.rsplit(":", 2)
+        if len(parts) == 3:
+            for cut in (1, 2):
+                try:
+                    float(parts[cut])
+                except ValueError:
+                    continue
+                return ":".join(parts[:cut]), ":" + ":".join(parts[cut:])
+    return value, ""
+
+
+def native_path_option(option: str, utf8: bool) -> bytes:
+    """One DLL option as bytes. Windows paths the code page cannot carry get an ASCII alias first.
+
+    Unified Tela (v0.5.20 and newer) parses path options as UTF-8 even on Windows; the legacy H3 bindings
+    take the ANSI code page. Both still turn some paths into narrow strings inside the engine, which fails
+    for characters outside the code page, so such paths are replaced by an ASCII alias of the same file.
+    """
     key, _, value = option.partition("=")
     if os.name != "nt" or key not in WINDOWS_PATH_OPTIONS:
         return option.encode("utf-8")
+    path, rest = split_path_option(key, value)
+    value = ascii_alias(path, key) + rest
+    return key.encode("ascii") + b"=" + value.encode("utf-8" if utf8 else "mbcs")
 
-    # Tela constructs Windows filesystem paths from narrow strings.
-    try:
-        encoded = value.encode("mbcs")
-        if encoded.decode("mbcs") == value:
-            return key.encode("ascii") + b"=" + encoded
-    except UnicodeError:
-        pass
-    raise ValueError(f"Tela's Windows DLL cannot represent the {key} path in the current ANSI code page: {value}")
+
+def encode_native_option(option: str) -> bytes:
+    """Legacy H3 bindings: filesystem options in the ANSI code page."""
+    return native_path_option(option, utf8=False)
 
 
 def native_error(message: bytes) -> str:
@@ -743,8 +767,8 @@ def render_replay(library, engine, abi, inputs, job, output):
 def native_options(options, library=None):
     # Unified Tela parses paths as UTF-8, even on Windows. The legacy H3
     # bindings still require the system code page for filesystem options.
-    encode = str.encode if isinstance(library, _TelaSymbols) else encode_native_option
-    encoded = [encode(option) for option in options]
+    utf8 = isinstance(library, _TelaSymbols)
+    encoded = [native_path_option(option, utf8) for option in options]
     return (c.c_char_p * len(encoded))(*encoded)
 
 

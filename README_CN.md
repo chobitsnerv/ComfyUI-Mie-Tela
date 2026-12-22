@@ -22,11 +22,12 @@
 
 ## 更新历史
 
-### 未发布 · 内存不足重试、资源观测与引擎提示
+### 未发布 · 内存不足重试、资源观测、引擎提示与非 ASCII 路径
 
 - **Retry After Out Of Memory**（默认开启，**Tela Runtime Settings** 的高级选项）。Tela 报告显存或主机内存不足时，插件会再运行一次该任务：卸载全部 ComfyUI 模型、关闭实时预览。显存不足时 **VRAM Budget** 减 512 MiB（`auto` 预算改为卸载后的空闲显存减 512 MiB，不低于 2 GiB）；主机内存不足时改为关闭 **Preload Codecs**，因为 Tela 的 `--ram-budget` 是上限，Tela 自己的报错要求调高而不是调低。覆盖 H3 常驻进程、一次性原生进程和 `tela render` 命令行节点（Ideogram、Viggle、放大器、RefVSR、H3 Image、V1 渲染器）；Create RefMod 不变。控制台记录收紧后的方案，第一次尝试的日志保留为 `*.attempt1.log`，第二次失败的报错会注明已重试。预算收紧可能让 Tela 对片段分窗，需要输出与原方案完全一致时请关闭该开关。已保存的工作流加载后开关为开。尚未在 GPU 上实测（待实测）。
 - **资源观测。** Tela 进程运行期间，插件每半秒采样一次该 GPU 的空闲显存和主机空闲内存，按进度阶段（encode、sample、decode；命令行节点不报告阶段时记为 `render`）保留最低值。任务结束后控制台打印 `Resource minima for …`，列出最紧张的阶段，日志里有 Tela 自己的 `peak_vram` 时一并给出；**Tela Check Runtime** 新增 `Recent renders` 一行，列出本次 ComfyUI 会话最近三次渲染，JSON 结果保留最近十次。采样来自 ComfyUI 进程（`torch.cuda.mem_get_info`、`psutil`），因此包含 ComfyUI 自己的模型；渲染本身不受影响。当 Tela 的分窗计划与请求不符时控制台也会提醒，例如 **Force Single Pass** 的片段因超出 **VRAM Budget** 被 Tela 自动分窗，或手动窗口帧数被取整到 Tela 的潜变量网格（17k+5 帧）。节点无改动。GPU 行为待实测。
 - **Tela 的警告显示到页面。** Tela 以警告形式写出的日志行（`tela: warning: …`，含自动分窗；v0.5.19 与 v0.5.20 为 `tela: context windowing enabled`）、`[tela:warn] GPU monitoring` 提示和 `[tela:perf:strict]` 错误，现在会在任务运行时以 toast 显示在 ComfyUI 页面上，控制台仍保留完整日志；`[tela:perf:warn]` 性能提示只收集不弹出。插件自己的渲染警告（内存不足重试、分窗计划与请求不符）走同一通道。**Tela Check Runtime** 在 `Recent engine notices` 一行和面板中列出本次 ComfyUI 会话的提示（重复行只计一次，最多保留 50 条）。节点无改动。GPU 行为待实测。
+- **常驻进程支持 Windows 代码页之外的模型路径。** Tela 的 DLL 会把模型路径转回窄字符串用于缓存标识和错误文本，遇到系统 ANSI 代码页无法表示的字符（例如英文 Windows 上的中文目录，或任何位置的 emoji）会失败（Win32 错误 1113）；插件以前直接报 `cannot represent the … path in the current ANSI code page`。现在这类路径会以同一文件的 ASCII 别名交给 Tela：卷保留 8.3 短名时用短名，否则在 `<盘符>:\MieTelaAlias`（或 `%ProgramData%`、`%LOCALAPPDATA%`、`%TEMP%`）建硬链接，仅目录含非 ASCII 字符时则对其目录建 junction。不复制、不移动文件；别名记录在旁边的 `manifest.json`，模型删除后自动清理。代码页能表示的路径、`tela render` 命令行节点和 Linux 不受影响。无法建立别名时，错误信息列出尝试过的方式。详见[模型文件](#模型文件)。尚未用真实 DLL 实测（待实测）。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -793,6 +794,8 @@ Tela v0.5.19 已在 Windows V9 通过 FL2VA、Ref2VA、两阶段采样和一采�
 ## 模型文件
 
 节点会读取 ComfyUI 的模型目录，以及 `extra_model_paths.yaml` 里配置的外置模型目录。
+
+**Windows 代码页之外的路径字符**　`tela render` 命令行接受任意 Unicode 路径。常驻 H3 进程通过 Tela 的 DLL 工作，DLL 内部仍会把模型路径转换为系统 ANSI 代码页，含该代码页无法表示的字符的路径（英文 Windows 上的中文目录、emoji）会在 Tela 内部失败。对这类路径，常驻进程改为传入同一文件的 ASCII 别名：卷保留 8.3 短名时用短名；否则在 `<盘符>:\MieTelaAlias`（同盘上依次回退到 `%ProgramData%`、`%LOCALAPPDATA%`、`%TEMP%`）建硬链接；文件名本身是 ASCII 时则对所在目录建 junction。模型不会被复制或移动；别名目录内有 `manifest.json`，新建别名时顺带清理失效条目。若都不可行（FAT 卷、盘根目录不可写且文件名非 ASCII），错误信息会列出尝试过的方式；重命名目录，或用 `fsutil 8dot3name set <盘符>: 0` 开启 8.3 短名即可解决。系统代码页为 UTF-8（Windows 的「Beta: 使用 Unicode UTF-8」选项）时无需别名。尚未用真实 DLL 验证（待实测）。
 
 FL2VA 和 Ref2VA 节点都需在 **Text Encoder**、**Video VAE** 和 **Audio VAE** 下拉框中选择已登记的权重文件（推荐文件名见下表）。二采（`input latent`）由 ComfyUI 编码参考素材和解码输出帧。两阶段示例的一采和二采共用一份 INT8 ConvRot Video VAE。如果 ComfyUI 在二采时加载失败，在二采节点里换成 `minimax_h3_video_vae_fp16.safetensors`。工作流里单独的 **VAE Decode** 使用它连接的 VAE。
 
