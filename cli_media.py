@@ -36,6 +36,8 @@ def runtime_values(settings, *, h3=False, frames=None):
         raise ValueError("Native latent upscale needs an H3 video sampler.")
     if settings.get("live_preview"):
         raise ValueError("Live previews require H3 Image V2 or an H3 video sampler.")
+    if settings.get("segment_cache"):
+        raise ValueError("Tela Segment Cache applies to Tela Segment Sampler. Disconnect it from this node's options.")
     if settings.get("window_prompts"):
         raise ValueError("Tela Window Prompts applies to the H3 video samplers. Disconnect it from this node's options.")
     opts = host_memory_options(settings.get("preload_codecs", "default"), settings.get("ram_budget", "auto"),

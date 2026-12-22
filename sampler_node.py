@@ -496,7 +496,9 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
               cfg=1.0, negative_prompt="", guidance="linear", slg="off", spectral=None, refmod_entries=(),
               step_cache=None, video_codec=None, video_preset=None, strict_fastpath="default",
               include_guide_audio=None, plato_key=None, keep_comfy_models=False, retry_on_oom=True,
-              output_mode=None, video_crf=17, window_prompts=None):
+              output_mode=None, video_crf=17, window_prompts=None, segment_cache=None):
+    if segment_cache:
+        raise ValueError("Tela Segment Cache applies to Tela Segment Sampler. Disconnect it from this sampler's options.")
     if output_mode not in (None, "images", "video_file"):
         raise ValueError("Output Mode must be images or video_file.")
     video_file = output_mode == "video_file"

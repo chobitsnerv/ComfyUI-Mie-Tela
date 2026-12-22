@@ -14,7 +14,9 @@ from .refine_request import (
     AUDIO_SHIFT, VIDEO_SHIFT, h3_audio_steps, matches_audio_grid, silent_audio, split_latents, video_geometry,
 )
 from .sampler_node import load_vae, ordered_reference_audio, sample_h3
+from .segment_cache import DEFAULT_GROUP, SegmentCache, cache_group, segment_key
 from .sampler_v2 import (
+    settings_schema,
     CATEGORY, FL2VAReferences, Ref2VAReferences, TelaModel, TelaOptions, TelaPrepareContinuation,
 )
 
@@ -160,6 +162,40 @@ def sample_segment(model, mode, prompt, samples, start_from, sampler, steps, den
                    references=None, options=None, previous=None, history_frames=0,
                    continuation_model=None, original_audio=None, continuation_mode="video_only",
                    drift_control="off", anchor_latent=None, anchor_strength=0.25, **sampling):
+    """Return an untrimmed segment, reusing a stored one when Tela Segment Cache is chained into options."""
+    spec = (options or {}).get("segment_cache") or sampling.pop("segment_cache", None)
+    if options and "segment_cache" in options:
+        options = {key: value for key, value in options.items() if key != "segment_cache"}
+    arguments = dict(model=model, mode=mode, prompt=prompt, samples=samples, start_from=start_from, sampler=sampler,
+                     steps=steps, denoise=denoise, seed=seed, references=references, options=options,
+                     previous=previous, history_frames=history_frames, continuation_model=continuation_model,
+                     original_audio=original_audio, continuation_mode=continuation_mode, drift_control=drift_control,
+                     anchor_latent=anchor_latent, anchor_strength=anchor_strength)
+    if not spec:
+        return _sample_segment(**arguments, **sampling)
+    cache = SegmentCache(spec.get("group"))
+    key = segment_key(model=model, mode=mode, prompt=prompt, samples=samples, start_from=start_from, sampler=sampler,
+                      steps=steps, denoise=denoise, seed=seed, references=references,
+                      settings={**(options or {}), **sampling}, previous=previous, history_frames=history_frames,
+                      continuation_model=continuation_model, original_audio=original_audio,
+                      continuation_mode=continuation_mode, drift_control=drift_control, anchor_latent=anchor_latent,
+                      anchor_strength=anchor_strength)
+    with cache.lock(key):
+        stored = cache.lookup(key)
+        if stored is not None:
+            return stored
+        video, audio, av, calls = _sample_segment(**arguments, **sampling)
+        cache.store(key, video, audio, av, calls, {"mode": mode, "start_from": start_from, "seed": seed,
+                                                    "history_frames": history_frames,
+                                                    "continuation_mode": continuation_mode,
+                                                    "prompt": (prompt or "")[:160]})
+        return video, audio, av, calls
+
+
+def _sample_segment(model, mode, prompt, samples, start_from, sampler, steps, denoise, seed,
+                    references=None, options=None, previous=None, history_frames=0,
+                    continuation_model=None, original_audio=None, continuation_mode="video_only",
+                    drift_control="off", anchor_latent=None, anchor_strength=0.25, **sampling):
     """Return an untrimmed segment. The caller owns ordering, storage and timeline cuts."""
     frames = _preflight(samples, start_from, previous, history_frames, continuation_model,
                         original_audio, references)
@@ -312,6 +348,22 @@ class TelaContinuationSettings(io.ComfyNode):
         return io.NodeOutput("off" if continuation_mode == "audio_only" else drift_control,
                              anchor_strength, continuation_mode, history_frames, start, video.shape[2] - start,
                              history_frames / H3_FPS, (frames - history_frames) / H3_FPS)
+
+
+class TelaSegmentCache(io.ComfyNode):
+    """Chain into Tela Segment Sampler options to reuse finished segments after an interruption."""
+
+    @classmethod
+    def define_schema(cls):
+        return settings_schema("MieTelaSegmentCache", "Tela Segment Cache", [
+            io.String.Input("group", display_name="Group", default=DEFAULT_GROUP,
+                            tooltip="Folder name under output/mie-tela/segments. Use one group per long video. A segment "
+                                    "whose request matches a stored file is loaded instead of rendered."),
+        ])
+
+    @classmethod
+    def execute(cls, group=DEFAULT_GROUP, options=None):
+        return io.NodeOutput({**(options or {}), "segment_cache": {"group": cache_group(group)}})
 
 
 class TelaDriftControl(io.ComfyNode):

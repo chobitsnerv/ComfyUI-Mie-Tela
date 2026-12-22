@@ -13,7 +13,7 @@ from .latent_node import TelaPikaLatent
 from .av_latent import TelaLoadAVLatent, TelaSaveAVLatent
 from .output_latent import TelaLoadLatentFromOutput
 from .legacy_controls import upgrade_prompt
-from .segment_node import TelaContinuationSettings, TelaDriftControl, TelaSegmentSamplerV1
+from .segment_node import TelaContinuationSettings, TelaDriftControl, TelaSegmentCache, TelaSegmentSamplerV1
 from .nodes import TelaAddLoRA, TelaRender, register_plato_keys
 from .refine_node import TelaRefineLatent
 from .runtime_node import TelaCheckRuntime, register_routes
@@ -60,7 +60,7 @@ class TelaExtension(ComfyExtension):
                 TelaRef2VAReferencesV2, TelaRef2VAReferences, TelaRef2VAFramePins, TelaRef2VATailPins, TelaJoinH3Segments,
                 TelaPrepareContinuation, TelaSegmentSamplerV1, TelaDriftControl, TelaLoadLatentFromOutput,
                 TelaSaveAVLatent, TelaLoadAVLatent,
-                TelaContinuationSettings, TelaNativeUpscaleSettings, TelaColorMatch, TelaH3Soft,
+                TelaContinuationSettings, TelaSegmentCache, TelaNativeUpscaleSettings, TelaColorMatch, TelaH3Soft,
                 TelaIdeogramImage, TelaImageUpscaler, TelaVideoUpscaler, TelaViggleRemake,
                 TelaIdeogramOptions, TelaH3ImageOptions, TelaViggleOptions, TelaUpscalerOptions,
                 TelaIdeogramImageV2, TelaH3ImageV2, TelaViggleRemakeV2, TelaImageUpscalerV2, TelaVideoUpscalerV2]

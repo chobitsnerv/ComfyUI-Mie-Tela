@@ -93,14 +93,18 @@ def av_latent_tensors(samples):
     return tensors, {"width": width, "height": height, "frames": frames, "audio_steps": steps}
 
 
-def save_av_latent(path, samples, *, hidden=None):
-    """Write one tela_av_latent_v1 file; returns the canvas facts that went into its metadata."""
+def save_av_latent(path, samples, *, hidden=None, extra=None):
+    """Write one tela_av_latent_v1 file; returns the canvas facts that went into its metadata.
+
+    `extra` adds string metadata entries, for example the segment cache key.
+    """
     from safetensors.torch import save_file
 
     tensors, facts = av_latent_tensors(samples)
     metadata = {"format": FORMAT, "family": "h3",
                 "tela": json.dumps({"plugin": "ComfyUI-Mie-Tela", "plugin_version": plugin_version(), **facts})}
     metadata.update(workflow_metadata(hidden))
+    metadata.update({str(key): str(value) for key, value in (extra or {}).items()})
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(path), metadata=metadata)
     return facts

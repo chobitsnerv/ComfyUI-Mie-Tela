@@ -22,7 +22,7 @@
 
 ## 更新历史
 
-### 未发布 · 内存不足重试、资源观测、引擎提示、非 ASCII 路径、残留进程、视频文件输出、AV latent 文件与分窗提示词
+### 未发布 · 内存不足重试、资源观测、引擎提示、非 ASCII 路径、残留进程、视频文件输出、AV latent 文件、分窗提示词与分段复用
 
 - **Retry After Out Of Memory**（默认开启，**Tela Runtime Settings** 的高级选项）。Tela 报告显存或主机内存不足时，插件会再运行一次该任务：卸载全部 ComfyUI 模型、关闭实时预览。显存不足时 **VRAM Budget** 减 512 MiB（`auto` 预算改为卸载后的空闲显存减 512 MiB，不低于 2 GiB）；主机内存不足时改为关闭 **Preload Codecs**，因为 Tela 的 `--ram-budget` 是上限，Tela 自己的报错要求调高而不是调低。覆盖 H3 常驻进程、一次性原生进程和 `tela render` 命令行节点（Ideogram、Viggle、放大器、RefVSR、H3 Image、V1 渲染器）；Create RefMod 不变。控制台记录收紧后的方案，第一次尝试的日志保留为 `*.attempt1.log`，第二次失败的报错会注明已重试。预算收紧可能让 Tela 对片段分窗，需要输出与原方案完全一致时请关闭该开关。已保存的工作流加载后开关为开。尚未在 GPU 上实测（待实测）。
 - **资源观测。** Tela 进程运行期间，插件每半秒采样一次该 GPU 的空闲显存和主机空闲内存，按进度阶段（encode、sample、decode；命令行节点不报告阶段时记为 `render`）保留最低值。任务结束后控制台打印 `Resource minima for …`，列出最紧张的阶段，日志里有 Tela 自己的 `peak_vram` 时一并给出；**Tela Check Runtime** 新增 `Recent renders` 一行，列出本次 ComfyUI 会话最近三次渲染，JSON 结果保留最近十次。采样来自 ComfyUI 进程（`torch.cuda.mem_get_info`、`psutil`），因此包含 ComfyUI 自己的模型；渲染本身不受影响。当 Tela 的分窗计划与请求不符时控制台也会提醒，例如 **Force Single Pass** 的片段因超出 **VRAM Budget** 被 Tela 自动分窗，或手动窗口帧数被取整到 Tela 的潜变量网格（17k+5 帧）。节点无改动。GPU 行为待实测。
@@ -33,6 +33,7 @@
 - **ARM64 / DGX Spark 自行编译说明。** [使用本地运行时](#使用本地运行时)新增一节，说明如何在 aarch64 上编译上游运行时并用 Choose tela 或 `TELA_EXECUTABLE` 接入。仅文档，插件不提供构建脚本，ARM64 硬件尚未验证（待实测）。
 - **Tela Save AV Latent 🐑 与 Tela Load AV Latent 🐑。** 把视频 latent（接入 AV Latent 时连同音频 latent）按 Tela 的 `tela_av_latent_v1` 布局存成一个 `.safetensors` 文件到 ComfyUI output，并可读回为 `video_latent` 与 `AV Latent`。同一文件可直接作为 Tela 命令行的 `--canvas`，`tela render --decode=off` 写出的文件也能读取。见[保存后再续接](#保存后再续接)。GPU 待实测。
 - **Tela Window Prompts 🐑。** 给每个上下文窗口单独写一段提示词：空行分段，插件用 Tela 的 ` || ` 分隔符拼接，第 k 段交给第 k 个窗口。**Main Prompt** 选 `prefix` 时把采样器的主提示词放在每段之前，`ignore` 只发送各段。必须同时接入 **Tela Window Settings** 且 Window Frames 大于 0、Force Single Pass 关闭；插件按 Tela 的分窗算法预估窗口数，段数与窗口数不一致时提醒，渲染后若 Tela 未拆分提示词也会提醒。见[分窗提示词](#分窗提示词)与[示例](example_workflows/Tela%20FL2VA%20Window%20Prompts%20V2.json)。GPU 待实测。
+- **Tela Segment Cache 🐑。** 串进 **Tela Segment Sampler** 的 `options`：每段算完就按 `tela_av_latent_v1` 布局连同解码后的音频写入 `output/mie-tela/segments/<组名>/`，同一请求再次运行时直接读回，多段渲染中断后只需重算未完成的段。键包含模型文件、提示词、采样参数、画布、上一段 latent 和参考素材，不含预算、预览与进程设置。两个 ComfyUI 进程渲染同一段时互相等待。[三段续接示例](example_workflows/Tela%20Segment%20Continuation.json)已加入该节点。见[中断后继续分段渲染](#中断后继续分段渲染)。GPU 待实测。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -275,7 +276,7 @@ Linux x86_64 下，cu128 和 cu134 的 Tela 0.5.20、0.5.22 现在分别安装�
 
 | 目标 | 工作流 | 关键设置 |
 | --- | --- | --- |
-| 换提示词，延续上一段的动作或声音 | [三段续接](example_workflows/Tela%20Segment%20Continuation.json) | Pika 6 步。左侧橙色节点同时控制两处接缝。默认音画一起续接，重叠 39 帧。 |
+| 换提示词，延续上一段的动作或声音 | [三段续接](example_workflows/Tela%20Segment%20Continuation.json) | Pika 6 步。左侧橙色节点同时控制两处接缝。默认音画一起续接，重叠 39 帧。 **Tela Segment Cache** 保存已完成的段，中断后重跑只渲染缺失的段。 |
 | 先看片，再从磁盘续接下一段 | [保存与续接](example_workflows/Tela%20Segment%20Save%20and%20Resume.json) | 先运行 A，确认后加载两份 latent，只运行 B。可重启后继续。[操作步骤](#保存后再续接) |
 | 放大多段视频，独立选择二采模型和 LoRA | [三段续接与独立二采](example_workflows/Tela%20Segment%20Two%20Stage.json) | Pika 6 步一采，TaoMate 3 步二采，保留一采原音。 |
 | 用上一段末尾的几张图约束下一段 | [Ref2VA 多帧钉帧](example_workflows/Tela%20Ref2VA%20Frame%20Pins%20V2.json) | 从图片批次尾部取 N 帧，约束下一段开头的 N 帧。参考视频接口仍可另接素材。 |
@@ -466,6 +467,10 @@ RefMod 保存参考素材的潜空间数据。正向提示词仍负责指定角�
 `dynamic` 按 Euler 的每一步调整历史遮罩，`dynamic_anchor` 再叠加上述约束。两者均可能改变背景内容，8 步续接在两个版本均需 9 次原生调用。首段和二采保持 `off`。详见[适用范围与代价](SEGMENT_API.md#drift_control)。
 
 **多段共用设置**。三段示例使用 **Tela Continuation Settings 🐑**，接入共用画布后同时控制 B、C 两段的模式、重叠帧数、漂移校正和裁切。各段的 `previous` 接紧邻的上一段，`anchor_latent` 可一直连接 A 段。一采漂移校正只接 B、C。独立二采沿用相同的续接模式和重叠帧数。只需要共享漂移模式和强度时，也可以使用 **Tela Drift Control 🐑**。
+
+### 中断后继续分段渲染
+
+多段长视频渲染常因崩溃、关闭页面或取消队列而中断。**Tela Segment Cache 🐑** 让重跑的代价很小。把它串进每个 **Tela Segment Sampler 🐑** 的 `options`（[三段续接示例](example_workflows/Tela%20Segment%20Continuation.json)已接到 A、B、C 三段），并填一个 **Group** 组名，一部长片一个组。每个采样器根据决定结果的全部输入计算键：checkpoint、编码器和 VAE 文件（文件名、大小、修改时间）、LoRA、提示词、采样器、步数、降噪、种子、画布、`previous` latent、参考素材、续接与漂移设置，以及会改变画面的链式设置（如分窗、注意力）。显存与内存预算、预览、常驻和重试设置不参与，运行之间可以随意调整。算完的段写到 `output/mie-tela/segments/<组名>/<键>.safetensors`（Tela 的 `tela_av_latent_v1` 布局），旁边的 `<键>.audio.npz` 保存解码后的 PCM，`manifest.json` 记录提示词、种子、帧数和大小。同一请求再次运行时直接读回而不渲染；B 的键包含 A 的 latent，所以改动 A 后 B、C 也会重算。控制台对每段打印 `Segment reused from …` 或 `Segment stored as …`。两个 ComfyUI 进程遇到同一段时轮流进行：后到的等待前者完成再复用（取消队列可停止等待）。插件不会自动删除这些文件，成片完成后手动删除组目录即可。这些文件同样出现在 **Tela Load AV Latent 🐑** 的列表里，也可作为 Tela 命令行的 `--canvas`。
 
 ### 保存后再续接
 
@@ -774,6 +779,7 @@ Tela v0.5.19 已在 Windows V9 通过 FL2VA、Ref2VA、两阶段采样和一采�
 | **Tela Continuation Settings 🐑** | 从共用画布计算画面和音频裁切值，同时控制各段的续接模式、历史帧数和画面漂移校正。 |
 | **Tela Save AV Latent 🐑** | 把视频或 AV latent 按 `tela_av_latent_v1` 存成一个 safetensors 到 output，可作为 Tela 命令行的 `--canvas`。 |
 | **Tela Load AV Latent 🐑** | 列出并读取这类文件，返回 `video_latent` 与 `AV Latent`。保存后点 **Refresh Latents**。 |
+| **Tela Segment Cache 🐑** | 串进 **Tela Segment Sampler** 的 `options`。已完成的段存到 `output/mie-tela/segments/<组名>/`，同一请求再跑时直接复用。 |
 | **Tela Add LoRA 🐑** | 选中一个文件后自动出现下一行。每行可独立设置权重（−10 至 10，默认 1）和应用方式。 |
 
 两个采样器都支持 `empty latent` 一采和 `input latent` 二采。将解码后的 `IMAGE` 帧批次和 `AUDIO` 接入 **创建视频**，帧率设为 24，再接 **保存视频**。使用 VideoHelperSuite 时，把 **Video Combine** 的帧率设为 24，并打开 `save_output` 将成片保存到 ComfyUI 的输出目录。`video_latent` 可以接放大或下一阶段采样。

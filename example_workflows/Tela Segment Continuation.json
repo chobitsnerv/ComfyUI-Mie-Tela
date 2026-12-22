@@ -1,8 +1,8 @@
 {
   "id": "7f53bfa4-6116-449c-83b5-b9f583d79a55",
   "revision": 1,
-  "last_node_id": 88,
-  "last_link_id": 52,
+  "last_node_id": 89,
+  "last_link_id": 55,
   "nodes": [
     {
       "id": 7,
@@ -517,7 +517,7 @@
         {
           "name": "options",
           "type": "MIE_TELA_OPTIONS",
-          "link": null,
+          "link": 53,
           "shape": 7
         },
         {
@@ -829,7 +829,7 @@
         {
           "name": "options",
           "type": "MIE_TELA_OPTIONS",
-          "link": null,
+          "link": 54,
           "shape": 7
         },
         {
@@ -1395,7 +1395,7 @@
         {
           "name": "options",
           "type": "MIE_TELA_OPTIONS",
-          "link": null,
+          "link": 55,
           "shape": 7
         },
         {
@@ -2378,7 +2378,7 @@
       ],
       "size": [
         536,
-        210
+        330
       ],
       "flags": {},
       "mode": 0,
@@ -2386,12 +2386,93 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "**中文**　选择比例、百万像素和每段时长。宽高按 32 对齐。24 fps 下，5 秒向上对齐到 124 帧（约 5.17 秒）。  \n重叠帧数须小于每段帧数。\n\n**English**　Choose a ratio, megapixels and seconds per segment. Keep the multiple at 32. At 24 fps, 5 s rounds up to 124 frames (≈5.17 s).  \nKeep overlap shorter than each segment."
+        "**中文**　选择比例、百万像素和每段时长。宽高按 32 对齐。24 fps 下，5 秒向上对齐到 124 帧（约 5.17 秒）。  \n重叠帧数须小于每段帧数。  \n**Tela Segment Cache** 接在三段采样器的 options 上：算完的段写入 `output/mie-tela/segments/bakery/`，中断后重新运行时原样读回，只重算未完成的段。改动某段的提示词或种子后，该段及其后的段会重新渲染。\n\n**English**　Choose a ratio, megapixels and seconds per segment. Keep the multiple at 32. At 24 fps, 5 s rounds up to 124 frames (≈5.17 s).  \nKeep overlap shorter than each segment.  \n**Tela Segment Cache** feeds the options of all three samplers: finished segments are written to `output/mie-tela/segments/bakery/` and read back as they are when the run is repeated after an interruption, so only unfinished segments render again. Changing a segment's prompt or seed renders that segment and the ones after it again."
       ],
       "title": "使用说明 / Quick Guide",
       "color": "#253a47",
       "bgcolor": "#192a35",
       "order": 29
+    },
+    {
+      "id": 89,
+      "type": "MieTelaSegmentCache",
+      "title": "断点续跑  /  Segment Cache",
+      "pos": [
+        642,
+        1300
+      ],
+      "size": [
+        495,
+        82
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "showAdvanced": null,
+      "properties": {
+        "Node name for S&R": "MieTelaSegmentCache"
+      },
+      "inputs": [
+        {
+          "color_off": null,
+          "color_on": null,
+          "dir": null,
+          "label": null,
+          "localized_name": "Group",
+          "locked": null,
+          "name": "group",
+          "nameLocked": null,
+          "removable": null,
+          "shape": null,
+          "type": "STRING",
+          "widget": {
+            "name": "group"
+          },
+          "link": null
+        },
+        {
+          "color_off": null,
+          "color_on": null,
+          "dir": null,
+          "label": null,
+          "localized_name": "options",
+          "locked": null,
+          "name": "options",
+          "nameLocked": null,
+          "removable": null,
+          "shape": 7,
+          "type": "MIE_TELA_OPTIONS",
+          "pos": null,
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "color_off": null,
+          "color_on": null,
+          "dir": null,
+          "label": null,
+          "localized_name": "options",
+          "locked": null,
+          "name": "options",
+          "nameLocked": null,
+          "removable": null,
+          "shape": null,
+          "type": "MIE_TELA_OPTIONS",
+          "pos": null,
+          "links": [
+            53,
+            54,
+            55
+          ]
+        }
+      ],
+      "widgets_values": [
+        "bakery"
+      ],
+      "widgets_values_named": {
+        "group": "bakery"
+      }
     }
   ],
   "links": [
@@ -2810,6 +2891,30 @@
       5,
       2,
       "INT"
+    ],
+    [
+      53,
+      89,
+      0,
+      11,
+      10,
+      "MIE_TELA_OPTIONS"
+    ],
+    [
+      54,
+      89,
+      0,
+      21,
+      10,
+      "MIE_TELA_OPTIONS"
+    ],
+    [
+      55,
+      89,
+      0,
+      31,
+      10,
+      "MIE_TELA_OPTIONS"
     ]
   ],
   "groups": [
@@ -2832,7 +2937,7 @@
         620,
         720,
         540,
-        606
+        700
       ],
       "color": "#527f8f",
       "font_size": 24,

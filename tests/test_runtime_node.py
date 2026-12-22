@@ -187,7 +187,7 @@ class RuntimeNodeTest(unittest.TestCase):
             "TelaStepCacheSettings", "TelaIdeogramCanvasV2", "TelaRefVSRSettings", "TelaRefVSRVideo", "TelaVideoEncodingOptions",
             "TelaRef2VAReferences", "TelaRef2VAFramePins", "TelaRef2VATailPins", "TelaJoinH3Segments", "TelaPrepareContinuation",
             "TelaSegmentSamplerV1", "TelaDriftControl", "TelaContinuationSettings", "TelaNativeUpscaleSettings",
-            "TelaLoadLatentFromOutput", "TelaSaveAVLatent", "TelaLoadAVLatent", "TelaWindowPrompts",
+            "TelaLoadLatentFromOutput", "TelaSaveAVLatent", "TelaLoadAVLatent", "TelaWindowPrompts", "TelaSegmentCache",
         ]
         self.assertCountEqual([node.__name__ for node in nodes], core_names)
 
