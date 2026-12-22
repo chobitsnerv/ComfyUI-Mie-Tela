@@ -1,4 +1,5 @@
 """Build and execute an isolated Tela CLI render."""
+from collections import deque
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from base64 import b64decode
@@ -17,7 +18,7 @@ import signal
 import subprocess
 import sys
 from threading import Lock
-from time import sleep
+from time import monotonic, sleep, time
 from uuid import uuid4
 
 from .install import approved_runtime_releases, load_runtime_release, managed_runtime, manual_executable, runtime_catalog
@@ -344,6 +345,129 @@ def _keep_first_attempt_log(log_path) -> None:
             path.replace(path.with_name(f"{path.stem}.attempt1{path.suffix}"))
     except OSError:
         pass
+
+# ---- Resource observation -----------------------------------------------------------------------
+RESOURCE_SAMPLE_INTERVAL = 0.5
+RESOURCE_HISTORY_SIZE = 10
+_resource_history = deque(maxlen=RESOURCE_HISTORY_SIZE)
+_resource_lock = Lock()
+
+
+def default_resource_probe(device=None):
+    """(free VRAM bytes, free host RAM bytes) as the ComfyUI process sees them; None where unavailable."""
+    vram = ram = None
+    try:
+        import torch
+
+        if torch.cuda.is_available() and (device is None or getattr(device, "type", "cuda") == "cuda"):
+            vram = int(torch.cuda.mem_get_info(device)[0] if device is not None else torch.cuda.mem_get_info()[0])
+    except Exception:  # noqa: BLE001 - observation must never fail a render
+        pass
+    try:
+        import psutil
+
+        ram = int(psutil.virtual_memory().available)
+    except Exception:  # noqa: BLE001
+        pass
+    return vram, ram
+
+
+def progress_stage(progress_file) -> str:
+    """The stage the worker last wrote to its progress file (encode, sample, decode, ...), else render."""
+    if not progress_file:
+        return "render"
+    try:
+        stage = json.loads(Path(progress_file).read_text(encoding="utf-8")).get("stage")
+    except (OSError, ValueError, AttributeError):
+        return "render"
+    return stage if isinstance(stage, str) and stage else "render"
+
+
+class ResourceSampler:
+    """Free VRAM and host RAM while a Tela process runs, with the lowest value per progress stage.
+
+    Both transports poll their process every 0.25 s; sample() rides on that poll and reads the probe
+    at most every RESOURCE_SAMPLE_INTERVAL. A probe that never answers is given up after three tries.
+    """
+
+    def __init__(self, device=None, *, probe=None, clock=monotonic, interval=RESOURCE_SAMPLE_INTERVAL):
+        self.device = device
+        self.probe = probe or default_resource_probe
+        self.clock = clock
+        self.interval = interval
+        self.minima = {}
+        self.samples = 0
+        self.empty_probes = 0
+        self.last_sample = None
+        self.started = clock()
+
+    def sample(self, progress_file=None, *, force=False) -> bool:
+        if self.empty_probes >= 3:
+            return False
+        now = self.clock()
+        if not force and self.last_sample is not None and now - self.last_sample < self.interval:
+            return False
+        self.last_sample = now
+        vram, ram = self.probe(self.device)
+        if vram is None and ram is None:
+            self.empty_probes += 1
+            return False
+        entry = self.minima.setdefault(progress_stage(progress_file), {"vram_free_min": None, "ram_free_min": None})
+        for key, value in (("vram_free_min", vram), ("ram_free_min", ram)):
+            if value is not None and (entry[key] is None or value < entry[key]):
+                entry[key] = int(value)
+        self.samples += 1
+        return True
+
+    def finish(self, description, log_path=None):
+        """Record this render's minima, log them, and return the record; None when nothing was sampled."""
+        if not self.samples:
+            return None
+        record = {"description": description, "finished": time(), "seconds": round(self.clock() - self.started, 1),
+                  "samples": self.samples, "stages": self.minima, "tela_peak_vram_gib": tela_peak_vram(log_path)}
+        for key in ("vram_free_min", "ram_free_min"):
+            lowest = min(((entry[key], stage) for stage, entry in self.minima.items() if entry[key] is not None),
+                         default=(None, None))
+            record[key], record[key.replace("_free_min", "_min_stage")] = lowest
+        with _resource_lock:
+            _resource_history.append(record)
+        logger.info("[Mie-Tela] Resource minima for %s: %s", description, describe_resource_record(record))
+        return record
+
+
+def tela_peak_vram(log_path):
+    """Tela's own peak_vram from its [tela:perf] line, in GiB, when the log has one."""
+    match = None
+    for match in re.finditer(r"\bpeak_vram=([0-9]+(?:\.[0-9]+)?)GiB", read_log_tail(log_path)):
+        pass
+    return float(match[1]) if match else None
+
+
+def describe_resource_record(record) -> str:
+    gib = lambda value: f"{value / 2**30:.1f} GiB"  # noqa: E731
+    parts = []
+    if record.get("vram_free_min") is not None:
+        parts.append(f"VRAM free {gib(record['vram_free_min'])} ({record['vram_min_stage']})")
+    if record.get("ram_free_min") is not None:
+        parts.append(f"host RAM free {gib(record['ram_free_min'])} ({record['ram_min_stage']})")
+    if record.get("tela_peak_vram_gib") is not None:
+        parts.append(f"Tela peak VRAM {record['tela_peak_vram_gib']:.1f} GiB")
+    return " · ".join(parts) or "no samples"
+
+
+def resource_history():
+    with _resource_lock:
+        return list(_resource_history)
+
+
+def describe_resource_history(limit=3) -> str:
+    """One status line for Check Runtime: the latest renders of this ComfyUI session, newest first."""
+    records = resource_history()
+    if not records:
+        return "Recent renders: no resource samples in this ComfyUI session."
+    return "Recent renders: " + "; ".join(f"{item['description']} · {describe_resource_record(item)}"
+                                           for item in reversed(records[-limit:]))
+
 
 
 def memory_plan_from_command(command, *, keep_comfy_models=False) -> MemoryPlan:
@@ -987,6 +1111,7 @@ def run_output_process(
     last_reported = None
     last_sequence = 0
     popen_kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    sampler = ResourceSampler()
     with log_path.open("wb") as log:
         process = subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -997,6 +1122,7 @@ def run_output_process(
                 check_interrupted()
                 last_reported = _read_progress(progress_file, last_reported, on_progress)
                 last_sequence = _read_live_preview(preview_file, last_sequence, last_reported, on_progress, on_media)
+                sampler.sample(progress_file)
                 try:
                     process.wait(timeout=0.25)
                 except subprocess.TimeoutExpired:
@@ -1007,6 +1133,7 @@ def run_output_process(
             if process.poll() is None:
                 _terminate_process_tree(process)
 
+    sampler.finish(description, log_path)
     _emit_tela_summary(log_path)
     if process.returncode or not output.is_file() or not output.stat().st_size:
         with log_path.open("rb") as log:
@@ -1019,10 +1146,21 @@ def _emit_tela_summary(log_path: Path) -> None:
     mapped = evictions = None
     branch_lora = False
     warnings_seen = set()
+    requested_window = window_plan = None
     try:
         with log_path.open(encoding="utf-8", errors="replace") as log:
             for raw_line in log:
                 line = raw_line.strip()
+                if line.startswith("render_settings "):
+                    match = re.search(r"\bwindow_frames=(\d{1,9})\b", line)
+                    if match:
+                        requested_window = int(match[1])
+                elif line.startswith("context_window "):
+                    # Tela writes this line only when it windows the clip:
+                    # context_window mode=auto|explicit total_t=.. (..f) W=<latent t> (<frames>f) S=.. O=.. windows=N ..
+                    match = re.search(r"\bmode=(auto|explicit)\b.*\bW=\d{1,9} \((\d{1,9})f\).*\bwindows=(\d{1,9})\b", line)
+                    if match:
+                        window_plan = (match[1], int(match[2]), int(match[3]))
                 if line.startswith("dit_load "):
                     match = re.search(r"\bcheckpoint_tail_bytes=(\d{1,20})\b", line)
                     if match:
@@ -1057,4 +1195,10 @@ def _emit_tela_summary(log_path: Path) -> None:
         fields.append("fused kernels disabled by branch LoRA")
     if fields:
         logger.info("[Mie-Tela] Memory summary: %s", ", ".join(fields))
+    if requested_window and window_plan and window_plan[1] != requested_window:
+        mode, frames, windows = window_plan
+        hint = ("The single pass did not fit the VRAM budget; raise VRAM Budget, shorten the clip or lower the size "
+                "to keep the requested plan." if mode == "auto" else "Tela rounds windows to its latent grid (17k+5 frames).")
+        logger.warning("[Mie-Tela] Context window plan differs from the request: %d-frame windows were requested, "
+                       "Tela planned %d windows of %d frames (%s). %s", requested_window, windows, frames, mode, hint)
     logger.debug("[Mie-Tela] Process log retained at %s", log_path)

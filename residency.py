@@ -311,10 +311,11 @@ class ResidentWorker:
 
     def run(self, command, config, output, check_interrupted, description, *, key, env,
             prepare, release, progress_file, preview_file, on_progress, on_media, engine_key=None):
-        from .backend import _emit_tela_summary, _read_live_preview, _read_progress
+        from .backend import ResourceSampler, _emit_tela_summary, _read_live_preview, _read_progress
 
         self._claim(wait=True)
         log_path = output.with_suffix(".log")
+        sampler = ResourceSampler(self.device)
         try:
             check_interrupted()
             if self.process is not None:
@@ -340,6 +341,7 @@ class ResidentWorker:
                     self._copy_log(log)
                     last_progress = _read_progress(progress_file, last_progress, on_progress)
                     sequence = _read_live_preview(preview_file, sequence, last_progress, on_progress, on_media)
+                    sampler.sample(progress_file)
 
                 self._send("render", config=str(config), output=str(output), device=self.device.index or 0)
                 try:
@@ -363,6 +365,7 @@ class ResidentWorker:
             self._close("interrupted")
             raise
         finally:
+            sampler.finish(description, log_path)
             _emit_tela_summary(log_path)
             if release:
                 with self.state_lock:

@@ -117,7 +117,7 @@ class TelaLatentTest(unittest.TestCase):
         wrap = worker.PROGRESS_FN
         with (tempfile.TemporaryDirectory() as d, patch("sys.stderr", new_callable=StringIO),
               patch.object(worker, "PROGRESS_FN", side_effect=lambda fn: callbacks.append(fn) or wrap(fn)),
-              patch.object(worker, "write_progress", side_effect=lambda path, pair: pairs.append(pair) or True)):
+              patch.object(worker, "write_progress", side_effect=lambda path, pair, stage=None: pairs.append(pair) or True)):
             output = pathlib.Path(d) / "tela.npz"
             job = dict(library="tela.dll", checkpoint="h3", text_encoder="text", video_vae="video", audio_vae="audio",
                        tokenizer="tokenizer", vram_budget="auto", sampler="euler", knots="1,.8,.6,.4,.2,.1,0", loras=[],

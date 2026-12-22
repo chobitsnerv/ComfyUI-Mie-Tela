@@ -22,9 +22,10 @@
 
 ## 更新历史
 
-### 未发布 · 显存或主机内存不足时自动重试一次
+### 未发布 · 内存不足重试与资源观测
 
 - **Retry After Out Of Memory**（默认开启，**Tela Runtime Settings** 的高级选项）。Tela 报告显存或主机内存不足时，插件会再运行一次该任务：卸载全部 ComfyUI 模型、关闭实时预览。显存不足时 **VRAM Budget** 减 512 MiB（`auto` 预算改为卸载后的空闲显存减 512 MiB，不低于 2 GiB）；主机内存不足时改为关闭 **Preload Codecs**，因为 Tela 的 `--ram-budget` 是上限，Tela 自己的报错要求调高而不是调低。覆盖 H3 常驻进程、一次性原生进程和 `tela render` 命令行节点（Ideogram、Viggle、放大器、RefVSR、H3 Image、V1 渲染器）；Create RefMod 不变。控制台记录收紧后的方案，第一次尝试的日志保留为 `*.attempt1.log`，第二次失败的报错会注明已重试。预算收紧可能让 Tela 对片段分窗，需要输出与原方案完全一致时请关闭该开关。已保存的工作流加载后开关为开。尚未在 GPU 上实测（待实测）。
+- **资源观测。** Tela 进程运行期间，插件每半秒采样一次该 GPU 的空闲显存和主机空闲内存，按进度阶段（encode、sample、decode；命令行节点不报告阶段时记为 `render`）保留最低值。任务结束后控制台打印 `Resource minima for …`，列出最紧张的阶段，日志里有 Tela 自己的 `peak_vram` 时一并给出；**Tela Check Runtime** 新增 `Recent renders` 一行，列出本次 ComfyUI 会话最近三次渲染，JSON 结果保留最近十次。采样来自 ComfyUI 进程（`torch.cuda.mem_get_info`、`psutil`），因此包含 ComfyUI 自己的模型；渲染本身不受影响。当 Tela 的分窗计划与请求不符时控制台也会提醒，例如 **Force Single Pass** 的片段因超出 **VRAM Budget** 被 Tela 自动分窗，或手动窗口帧数被取整到 Tela 的潜变量网格（17k+5 帧）。节点无改动。GPU 行为待实测。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -574,6 +575,8 @@ ComfyUI 加载文本编码器、放大模型或 VAE 时可能需要回收显存�
 
 **Check Runtime** 还会输出 `Resident workers` 一行，统计本次 ComfyUI 会话中每个常驻进程 park 的次数、关闭的次数和原因，以及最近一次让位事件及其耗时。park 调用 Tela 的 `tela_free_vram`：引擎释放显存，但进程保留，下次采样时重新加载。ComfyUI 的显存申请只要空闲显存不够，无论申请多小都会让常驻进程 park，与 0.24.8 相同。
 
+其后的 `Recent renders` 一行列出本次会话最近三次 Tela 任务，以及每次任务期间观察到的最低空闲显存和主机内存，并注明发生在哪个进度阶段。可据此选择 **VRAM Budget**：若 sample 阶段的空闲显存接近零而 Tela 并未超出预算，说明其余显存被 ComfyUI 模型或其他进程占用；若最低值出现在 decode 阶段，则与 VAE 和 **VAE Tileshare** 有关。数值是 ComfyUI 进程看到的 GPU 空闲显存，每半秒采样一次，两次采样之间的短暂峰值不会被记录（待实测）。
+
 V2 在 **Tela Runtime Settings** 里设置 **Model Residency**，将 **Options** 输出同时接给一采、二采。V1 在采样节点的高级选项内设置。选项随工作流保存。较旧的 Tela 或不兼容的 ComfyUI 显存管理沿用每次采样独立启动进程的方式。
 
 ComfyUI 的「卸载所有模型和缓存」也会释放 Tela，当前工作流里没有 Tela 节点时同样生效。正在采样的任务会先完成并写出结果。直接申请 GPU 显存的第三方节点仍可能先遇到显存不足。Tela 释放后可重新排队。
@@ -593,10 +596,12 @@ ComfyUI 的「卸载所有模型和缓存」也会释放 Tela，当前工作流�
 
 从 0.18.1 起，采样回放会自动关闭 Tela 的预加载，即使环境变量已开启该选项。若仍使用 0.18.0 并遇到 [tokenizer not found](https://github.com/MieMieeeee/ComfyUI-Mie-Tela/issues/10)，可暂时把二采的 Preload Codecs 设为 `off`。
 
-**阅读日志**　采样结束后查看 ComfyUI 控制台的 `Memory summary`。只显示该次运行中 Tela 实际报告的指标。
+**阅读日志**　采样结束后查看 ComfyUI 控制台的 `Memory summary` 和 `Resource minima`。前者只显示该次运行中 Tela 实际报告的指标，后者是插件在 Tela 运行期间观察到的数值。
 
 - `file-backed weights` 是映射到模型文件的权重量，实际读盘量取决于系统缓存。若模型盘持续繁忙且出现 `OFF(branch_lora)`，INT8 模型可将 **Tela Add LoRA** 设为 `auto` 再比较。新的示例已用 `auto`，旧工作流仍保留保存的模式。
 - `text encoder evictions` 是文本编码器从显存换出的次数。预加载到系统内存后仍可能发生换出。若看到 `preload_codecs degraded to disk`，检查可用内存和预算。若看到 `heap_host_pageable`，主机到显卡的传输可能变慢，可关闭预加载再对照。
+- `Resource minima for …` 给出任务期间最低的空闲显存和主机内存及其所在阶段（encode、sample、decode），日志里有 Tela 的 `peak_vram` 时一并列出。decode 阶段或长片段的主机内存最低值只剩几 GiB，就能解释 Tela 的 `needs … GiB host RAM` 中止：缩短片段、降低分辨率，或关闭 **Preload Codecs**。同样的数值也显示在 **Tela Check Runtime** 的 `Recent renders` 一行。
+- `Context window plan differs from the request` 表示 Tela 实际使用的分窗与工作流请求不同：**Force Single Pass** 的片段超出 VRAM Budget 时 Tela 会自动分窗（调高预算、缩短片段或降低尺寸可保持单遍），手动设置的 **Window Frames** 则会被取整到 Tela 的潜变量网格（17k+5 帧）。
 
 ### Windows 实测与设置建议
 

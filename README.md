@@ -22,9 +22,10 @@ Use the official Tela runtime in ComfyUI to generate videos with audio, edit ima
 
 ## Release history
 
-### Unreleased · Retry once after running out of memory
+### Unreleased · Memory retry and resource observation
 
 - **Retry After Out Of Memory** (on by default, an advanced control of **Tela Runtime Settings**). When Tela reports that VRAM or host RAM ran out, the plugin runs the job once more: every ComfyUI model is unloaded and live previews are off. After a VRAM failure the **VRAM Budget** drops by 512 MiB (an `auto` budget becomes the VRAM free after the unload minus 512 MiB, never below 2 GiB). After a host-RAM failure **Preload Codecs** is turned off instead, because Tela's `--ram-budget` is a cap that Tela's own message asks you to raise. The retry covers the resident H3 worker, the one-shot native worker and the `tela render` CLI nodes (Ideogram, Viggle, the upscalers, RefVSR, H3 Image and the V1 renderer); Create RefMod is unchanged. The console logs the tighter plan, the first attempt's log stays beside the job as `*.attempt1.log`, and a second failure says that a retry happened. A tighter budget can make Tela window the clip, so turn the switch off when the output must match the first plan exactly. Saved workflows load with the switch on. Not yet GPU-tested (待实测).
+- **Resource observation.** While a Tela process runs, the plugin samples the free VRAM of the GPU and the free host RAM twice a second and keeps the lowest value for each progress stage (encode, sample, decode; `render` for CLI nodes without stage reports). After the job the console prints `Resource minima for …` with the stage that was tightest and Tela's own `peak_vram` when the log has one; **Tela Check Runtime** lists the last three renders of the ComfyUI session in a `Recent renders` line, and its JSON result carries the last ten. The samples come from the ComfyUI process (`torch.cuda.mem_get_info`, `psutil`), so they include ComfyUI's own models; nothing changes in the render itself. The console also warns when Tela's context window plan differs from the request, for example a **Force Single Pass** clip that Tela windowed because it did not fit the **VRAM Budget**, or manual window frames rounded to Tela's latent grid (17k+5 frames). No node changes. Not yet GPU-tested (待实测).
 
 ### Changes in 0.25.0 · Tela v0.5.26 compatibility
 
@@ -575,6 +576,8 @@ ComfyUI may reclaim VRAM to load the text encoder, upscaler or VAE. If Tela does
 
 **Check Runtime** also prints a `Resident workers` line for this ComfyUI session: how often each worker parked, how often it was closed and why, and the latest memory event with its duration. Parking sends Tela's `tela_free_vram`: the engine gives up its VRAM, but the process stays alive and reloads on the next sample. Any ComfyUI request that free VRAM cannot satisfy parks the worker, whatever its size, as in 0.24.8.
 
+A `Recent renders` line follows it with the last three Tela jobs of the session and the lowest free VRAM and host RAM seen during each, with the progress stage in which it occurred. Use it to pick a **VRAM Budget**: a sample stage that bottomed out near zero while Tela stayed within budget means ComfyUI models or other processes hold the rest; a decode stage minimum points at the VAE and **VAE Tileshare**. The values are the GPU's free memory as the ComfyUI process sees it, sampled twice a second, so short peaks between samples are missed (待实测).
+
 For V2, set **Model Residency** on **Tela Runtime Settings** and connect its **Options** output to both sampler stages. V1 exposes it under the sampler's advanced controls. The selection is saved with the workflow. Older runtimes and unsupported ComfyUI memory managers use one process per sample.
 
 ComfyUI's **Unload Models and Execution Cache** also releases the plugin's worker, regardless of the open workflow. A running sample finishes and saves its output before the worker exits. Third-party nodes that allocate GPU memory outside ComfyUI may still report an out-of-memory error before Tela can release. You can queue the workflow again after the release.
@@ -594,10 +597,12 @@ Set RAM Budget on **Tela Runtime Settings** and expand the advanced controls for
 
 Since 0.18.1, replay automatically disables Tela codec preloading even when the environment enables it. If you see [tokenizer not found](https://github.com/MieMieeeee/ComfyUI-Mie-Tela/issues/10) on 0.18.0, set Preload Codecs to `off` for refinement until you update.
 
-**Reading the logs.** After sampling, check the ComfyUI console for `Memory summary`. It shows only the metrics Tela reported for that run.
+**Reading the logs.** After sampling, check the ComfyUI console for `Memory summary` and `Resource minima`. The first shows only the metrics Tela reported for that run; the second shows what the plugin observed while Tela ran.
 
 - `file-backed weights` measures weights mapped from the model file. Actual disk reads depend on the OS cache. If disk activity stays high and you see `OFF(branch_lora)` on INT8, try `auto` in **Tela Add LoRA**. The bundled examples now use `auto`. Previously saved workflows retain their choices.
 - `text encoder evictions` counts evictions from GPU memory. These can happen even when the encoder stays in host RAM. If you see `preload_codecs degraded to disk`, check available memory and RAM Budget. If you see `heap_host_pageable`, GPU transfers may slow down. Try disabling preloading and compare render times.
+- `Resource minima for …` names the lowest free VRAM and host RAM during the job and the stage (encode, sample, decode) in which each occurred, plus Tela's `peak_vram` when its log reports one. A host RAM minimum below a few GiB during decode or on long clips explains Tela's `needs … GiB host RAM` stop; lower the clip length or resolution, or turn **Preload Codecs** off. The same numbers appear under `Recent renders` in **Tela Check Runtime**.
+- `Context window plan differs from the request` means Tela rendered with other windows than the workflow asked for: a **Force Single Pass** clip that did not fit the VRAM Budget (Tela windowed it automatically; raise the budget, shorten the clip or lower the size to keep one pass), or manual **Window Frames** rounded to Tela's latent grid of 17k+5 frames.
 
 ### Windows results and recommendations
 

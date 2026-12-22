@@ -836,10 +836,22 @@ def load_pcm(job, key, resources):
     return None, 0
 
 
-def write_progress(path, pair):
+# tela_stage values (native/include/tela/engine.h) grouped into the stages the resource sampler reports.
+PROGRESS_STAGES = {0: "encode", 1: "encode", 2: "sample", 3: "sample", 4: "sample", 5: "decode", 6: "decode",
+                   7: "done", 8: "calibrate"}
+
+
+def progress_stage_name(stage) -> str:
+    return PROGRESS_STAGES.get(stage, f"stage{stage}")
+
+
+def write_progress(path, pair, stage=None):
     pending = path.with_suffix(".tmp")
+    payload = {"value": pair[0], "max": pair[1]}
+    if stage:
+        payload["stage"] = stage
     try:
-        pending.write_text(json.dumps({"value": pair[0], "max": pair[1]}), encoding="utf-8")
+        pending.write_text(json.dumps(payload), encoding="utf-8")
         pending.replace(path)
         return True
     except OSError:
@@ -893,8 +905,10 @@ def render(job, output, session=None):
     sampling = "single-pass" if job.get("force_single_pass") else "auto"
     if sampling == "auto" and (job.get("window_settings") or {}).get("window_frames"):
         sampling = "manual-window"
+    requested_window = job["frames"] if sampling == "single-pass" else (job.get("window_settings") or {}).get("window_frames", 0)
     print(f"render_settings sampling={sampling} frames={job['frames']} "
-          f"size={job['width']}x{job['height']} budget={job['vram_budget']}", file=sys.stderr, flush=True)
+          f"size={job['width']}x{job['height']} budget={job['vram_budget']}"
+          + (f" window_frames={requested_window}" if requested_window else ""), file=sys.stderr, flush=True)
     path = Path(job["library"]).resolve()
     with ExitStack() as resources, (nullcontext(session) if session is not None else EngineSession()) as active:
         library, abi, input_type = active.load(path)
@@ -963,7 +977,7 @@ def render(job, output, session=None):
                     live_preview.submit(c.cast(event_ptr, c.POINTER(ProgressEvent)).contents, pair)
                 if pair is None or pair == last_pair:
                     return
-                if write_progress(progress_path, pair):
+                if write_progress(progress_path, pair, progress_stage_name(ev.stage)):
                     last_pair = pair
 
             callback_ref = PROGRESS_FN(_on_progress)

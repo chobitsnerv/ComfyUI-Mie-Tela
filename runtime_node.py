@@ -18,8 +18,8 @@ from comfy_api.latest import io
 from server import PromptServer
 
 from .backend import (
-    external_runtime, find_h3_library, manual_runtime_identity, probe_tela_runtime, require_approved_executable,
-    resolve_runtime, runtime_cache_key, runtime_root,
+    describe_resource_history, external_runtime, find_h3_library, manual_runtime_identity, probe_tela_runtime,
+    require_approved_executable, resolve_runtime, resource_history, runtime_cache_key, runtime_root,
 )
 from .install import (
     approved_runtime_releases, cuda_build_error, detect_cuda_driver_version, format_cuda_driver_version,
@@ -160,7 +160,7 @@ def _check_engine(on_progress=None):
         version += f" ({build})"
     lines = [f"Runtime ready: {executable}", summary,
              f"Tela {version} · H3 ABI {gpu['abi_version']} · CUDA initialized.",
-             f"H3 library: {gpu['library']}", describe_worker_statistics()]
+             f"H3 library: {gpu['library']}", describe_worker_statistics(), describe_resource_history()]
     if gpu.get("support") == "untested":
         lines.append("Tela reports this GPU architecture as untested.")
     notice = external_notice(source)
@@ -169,7 +169,7 @@ def _check_engine(on_progress=None):
         summary += " · Local executable"
     result = {"runtime_ready": True, "summary": summary, "status": "\n".join(lines), "_executable": executable,
               "source": source, "external": bool(notice), "residency_available": not reason,
-              "residency_workers": worker_statistics()}
+              "residency_workers": worker_statistics(), "resource_history": resource_history()}
     if build:
         result["active_build"] = build
     if previous := previous_runtime(installed, runtime_selection(runtime_dir)):
