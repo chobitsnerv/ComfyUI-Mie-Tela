@@ -21,6 +21,7 @@ from .backend import (
 from .install import runtime_features
 from .latent_worker import NATIVE_TAEH3, PIKA_KNOTS, PREVIEW_DEFAULTS, TAEH3_NAME, UPGRADE_TELA_HINT, uses_refine_modifiers
 from .lora_modes import lora_arguments
+from .media_tools import resolve_tools
 from .nodes import (
     AUDIO_VAE, ENCODER, MISSING_CHECKPOINT, VIDEO_VAE, TelaLoRAStack, TelaRuntimeNode, checkpoint_names,
     find_weight, ordered_reference_pictures, ref2va_inputs, reference_audio_samples, resolve_weight, save_reference,
@@ -138,7 +139,9 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
                     window_settings=None, strict_runtime_options=False, pins=(), refmods=(),
                     residency_policy=AUTOMATIC, native_upscale=None, return_audio_latent=False, host_options=None,
                     cfg=1.0, negative_prompt="", include_guide_audio=True, keep_comfy_models=False,
-                    retry_on_oom=True):
+                    retry_on_oom=True, video_file=None):
+    """Render one H3 clip natively. Returns (latent, audio, frames): frames is the decoded IMAGE tensor when
+    preview is set, the Path of the encoded file when video_file (codec, preset, crf) is given, else None."""
     executable = find_executable()
     if native_upscale:
         features = executable_features(executable)
@@ -197,6 +200,16 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
             media["live_preview"] = preview_config
         else:
             preview_file = None
+        video_path = None
+        if video_file:
+            tools = resolve_tools(Path(__file__).resolve().parent, executable)
+            if "ffmpeg" not in tools:
+                raise ValueError("Output Mode video_file needs ffmpeg. Install or import FFmpeg from Tela Check Runtime, "
+                                 "or set Output Mode to images.")
+            video_path = output_dir / "tela.mp4"
+            media["video_file"] = {**video_file, "path": str(video_path), "fps": H3_FPS,
+                                   "ffmpeg": tools["ffmpeg"], "ffprobe": tools.get("ffprobe")}
+            preview = True
         config = work / "render.json"
         # Tela uses these paths both in its filesystem API and as FFmpeg arguments.
         first_frame = save_reference(first, work / "first.png")
@@ -274,7 +287,11 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
                     "waveform": torch.from_numpy(data["audio"]).transpose(0, 1).unsqueeze(0).contiguous(),
                     "sample_rate": int(data["audio_rate"]),
                 }
-                preview_frames = torch.from_numpy(data["frames"]).float().div_(255) if preview else None
+                preview_frames = torch.from_numpy(data["frames"]).float().div_(255) if preview and "frames" in data else None
+            if video_path is not None:
+                if not video_path.is_file() or not video_path.stat().st_size:
+                    raise RuntimeError(f"Tela decoded the clip but no video file was written to {video_path}.")
+                return latent, audio, video_path
             return latent, audio, preview_frames
         finally:
             if preview_media is not None:

@@ -11,6 +11,7 @@ from pathlib import Path
 from queue import Queue
 import re
 import signal
+import subprocess
 import sys
 from threading import Thread
 import traceback
@@ -853,6 +854,91 @@ def mapped_input(path, resources):
         resources.callback(mapping.close)
     return array
 
+# ---- Video file output ---------------------------------------------------------------------------
+VIDEO_CHUNK_FRAMES = 8
+
+
+def video_encoder_command(spec, width, height, frame_count, audio_path, audio_rate, target):
+    """The ffmpeg command that turns raw RGB24 frames on stdin (and PCM from a file) into the target file."""
+    codec = spec.get("codec") or "auto"
+    if codec == "auto":
+        codec = "libx264"
+    preset = spec.get("preset") or ("p4" if codec == "h264_nvenc" else "medium")
+    quality = str(int(spec.get("crf", 17)))
+    command = [spec["ffmpeg"], "-y", "-hide_banner", "-loglevel", "error",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(spec.get("fps", 24)), "-i", "pipe:0"]
+    if audio_path is not None:
+        command += ["-f", "f32le", "-ar", str(audio_rate), "-ac", str(spec.get("channels", 2)), "-i", str(audio_path)]
+    command += ["-c:v", codec, "-preset", preset]
+    command += ["-rc", "vbr", "-cq", quality, "-b:v", "0"] if codec == "h264_nvenc" else ["-crf", quality]
+    command += ["-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-frames:v", str(frame_count)]
+    if audio_path is not None:
+        # No -shortest: it drops the final video frame when the AAC track ends a few samples early.
+        command += ["-c:a", "aac", "-b:a", "192k"]
+    command += ["-movflags", "+faststart", str(target)]
+    return command
+
+
+def probe_frame_count(ffprobe, target):
+    """Frames in the written file according to ffprobe, or None when ffprobe cannot say."""
+    try:
+        result = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-count_packets",
+                                 "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(target)],
+                                capture_output=True, text=True, timeout=600, check=False,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        return int(result.stdout.strip().splitlines()[0]) if result.returncode == 0 and result.stdout.strip() else None
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def encode_video_file(spec, frames, frame_count, width, height, audio=None, audio_rate=0):
+    """Write the decoded clip as a video file from the worker process, a few frames at a time.
+
+    The RGB buffer belongs to the engine and is streamed to ffmpeg in chunks, so the clip is never
+    copied whole into Python memory or into the result file. Audio PCM goes through a raw file next to
+    the target, which is removed afterwards.
+    """
+    import numpy as np
+
+    if not spec.get("ffmpeg"):
+        raise RuntimeError("Output Mode video_file needs ffmpeg. Install or import FFmpeg from Tela Check Runtime.")
+    target = Path(spec["path"])
+    audio_path = None
+    if audio is not None and len(audio):
+        audio_path = target.with_suffix(".pcm")
+        pcm = np.ascontiguousarray(audio, dtype=np.float32)
+        pcm.tofile(audio_path)
+        spec = {**spec, "channels": pcm.shape[1] if pcm.ndim == 2 else 1}
+    command = video_encoder_command(spec, width, height, frame_count, audio_path, audio_rate, target)
+    frame_bytes = width * height * 3
+    base = c.cast(frames, c.c_void_p).value
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        try:
+            for start in range(0, frame_count, VIDEO_CHUNK_FRAMES):
+                count = min(VIDEO_CHUNK_FRAMES, frame_count - start)
+                process.stdin.write(c.string_at(base + start * frame_bytes, count * frame_bytes))
+            process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        _, stderr = process.communicate(timeout=spec.get("timeout", 3600))
+    finally:
+        if audio_path is not None:
+            audio_path.unlink(missing_ok=True)
+    if process.returncode or not target.is_file() or not target.stat().st_size:
+        raise RuntimeError(f"ffmpeg could not write {target.name} (exit {process.returncode}): "
+                           f"{stderr.decode(errors='replace')[-800:].strip()}")
+    if spec.get("ffprobe"):
+        probed = probe_frame_count(spec["ffprobe"], target)
+        if probed is not None and probed != frame_count:
+            raise RuntimeError(f"{target.name} holds {probed} frames, but Tela decoded {frame_count}.")
+    print(f"video_file path={target} frames={frame_count} codec={command[command.index('-c:v') + 1]}",
+          file=sys.stderr, flush=True)
+    return target
+
+
 
 def load_pcm(job, key, resources):
     if job.get(key):
@@ -1043,7 +1129,11 @@ def render(job, output, session=None):
                 if audio_z is not None:
                     data["audio_latent"] = audio_z
                     print(f"audio_latent source=native steps={audio_z.shape[-1]}", file=sys.stderr, flush=True)
-            if job.get("preview", True):
+            if job.get("video_file"):
+                # The clip leaves the worker as a file; the result keeps only the latent and the audio.
+                encode_video_file(job["video_file"], result.frames, result.frame_count, result.width, result.height,
+                                  audio, audio_rate)
+            elif job.get("preview", True):
                 frames_shape = (result.frame_count, result.height, result.width, 3)
                 data["frames"] = np.ctypeslib.as_array(result.frames, shape=(int(np.prod(frames_shape)),)).reshape(frames_shape)
             np.savez(output, **data)

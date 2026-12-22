@@ -3,6 +3,7 @@
 from fractions import Fraction
 import logging
 from numbers import Integral
+from pathlib import Path
 import re
 
 import comfy.sd
@@ -115,11 +116,18 @@ def load_vae(selection, default_filename, cache=None):
     return vae
 
 
+NO_VIDEO = object()  # samplers without an Output Mode control keep their four outputs
+
+
 def sampler_outputs(latent, audio, video_vae, *, return_images, images=None, vae_cache=None,
-                    audio_vae=None, audio_latent=None, decode_images=True):
+                    audio_vae=None, audio_latent=None, decode_images=True, video=NO_VIDEO):
     if not return_images:
         return io.NodeOutput(latent, audio)
-    if images is None and decode_images:
+    if isinstance(video, Path):
+        # video_file mode: the worker encoded the frames, so nothing is decoded into an IMAGE tensor.
+        images = ExecutionBlocker("Output Mode is video_file: the frames were encoded into the Video File output. "
+                                  "Set Output Mode to images for IMAGE frames.")
+    elif images is None and decode_images:
         vae = load_vae(video_vae, CONDITION_VIDEO_VAE, cache=vae_cache)
         images = vae.decode(latent["samples"])
         if images.ndim == 5:
@@ -129,7 +137,14 @@ def sampler_outputs(latent, audio, video_vae, *, return_images, images=None, vae
         av_latent = make_av_latent(latent, audio, audio_vae, audio_latent, vae_cache)
     except Exception as error:
         av_latent = ExecutionBlocker(f"Tela could not produce AV Latent with the selected Audio VAE: {error}")
-    return io.NodeOutput(latent, audio, images, av_latent)
+    if video is NO_VIDEO:
+        return io.NodeOutput(latent, audio, images, av_latent)
+    if isinstance(video, Path):
+        video = InputImpl.VideoFromFile(str(video))
+    else:
+        video = ExecutionBlocker("Set Output Mode to video_file on this sampler to receive the clip as a video file "
+                                 "encoded by the Tela worker.")
+    return io.NodeOutput(latent, audio, images, av_latent, video)
 
 
 def trim_decoded_audio(audio, frames):
@@ -229,12 +244,16 @@ def additional_reference_audio_input():
     )
 
 
-def sampler_output_ports(*, include_images):
+def sampler_output_ports(*, include_images, include_video=False):
     outputs = [io.Latent.Output("video_latent"), io.Audio.Output("audio")]
     if include_images:
         outputs.append(io.Image.Output("images", tooltip="Decoded image frames at 24 fps. Audio is returned separately."))
         outputs.append(io.Latent.Output("av_latent", display_name="AV Latent",
                                         tooltip="Joint video and audio latent for refining the picture with fixed audio."))
+    if include_video:
+        outputs.append(io.Video.Output("video", display_name="Video File",
+                                       tooltip="The clip with its audio, encoded inside the Tela worker when Output Mode "
+                                               "is video_file. Blocked in images mode."))
     return outputs
 
 
@@ -472,10 +491,21 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
               vae_cache=None, preload_codecs="default", ram_budget="auto", gpu_limit="", refiner_residency="auto",
               cfg=1.0, negative_prompt="", guidance="linear", slg="off", spectral=None, refmod_entries=(),
               step_cache=None, video_codec=None, video_preset=None, strict_fastpath="default",
-              include_guide_audio=None, plato_key=None, keep_comfy_models=False, retry_on_oom=True):
-    if video_codec is not None or video_preset is not None:
-        raise ValueError("Tela Video Encoding Options needs a video file renderer. H3 samplers return frames. "
-                         "Choose the encoder on your Save Video node.")
+              include_guide_audio=None, plato_key=None, keep_comfy_models=False, retry_on_oom=True,
+              output_mode=None, video_crf=17):
+    if output_mode not in (None, "images", "video_file"):
+        raise ValueError("Output Mode must be images or video_file.")
+    video_file = output_mode == "video_file"
+    if (video_codec is not None or video_preset is not None) and not video_file:
+        raise ValueError("Tela Video Encoding Options needs a video file renderer. Set Output Mode to video_file on the "
+                         "V2 sampler to encode the clip inside the Tela worker, or choose the encoder on your Save Video node.")
+    if video_file and start_from != "empty latent":
+        raise ValueError("Output Mode video_file works with Start From set to empty latent. Tela's refine replay returns a "
+                         "latent only and ComfyUI decodes it, so keep images here and add a Save Video node.")
+    if video_file and (denoise == 0 and sigmas is None):
+        raise ValueError("Output Mode video_file needs denoise above 0: nothing is rendered at denoise 0.")
+    # Samplers with an Output Mode control carry a fifth output; without a file it is blocked.
+    video_port = NO_VIDEO if output_mode is None else None
     if refmod_entries and model_type != "Ref2VA":
         raise ValueError("Connect Tela RefMod Options to Ref2VA. FL2VA does not support RefMods.")
     split_steps = None
@@ -524,7 +554,7 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
             out_audio = trim_decoded_audio(out_audio, frames)
         return sampler_outputs({"samples": video}, out_audio, video_vae, return_images=return_images,
                                vae_cache=vae_cache, audio_vae=audio_vae, audio_latent=audio_latent,
-                               decode_images=decode_images)
+                               decode_images=decode_images, video=video_port)
 
     if checkpoint == MISSING_CHECKPOINT:
         raise ValueError("Select a checkpoint for the Tela H3 sampler.")
@@ -632,7 +662,9 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
         latent, audio, images = generate_latent(
             checkpoint, prompt, geometry, seed, vram_budget, sampler, knots, loras,
             pictures, reference_video, audio_input, first, last_frame, video_shift=video_shift, audio_mode=audio_mode,
-            text_encoder=text_encoder, video_vae=video_vae, audio_vae=audio_vae, preview=return_images and decode_images,
+            text_encoder=text_encoder, video_vae=video_vae, audio_vae=audio_vae,
+            preview=(return_images and decode_images) or video_file,
+            video_file={"codec": video_codec or "auto", "preset": video_preset, "crf": video_crf} if video_file else None,
             vae_tileshare=vae_tileshare, force_single_pass=force_single_pass, spark=spark,
             explicit_schedule=explicit_schedule, audio_shift=audio_shift, live_preview=live_preview,
             preview_settings={"interval": preview_interval, "size": preview_size, "frames": preview_frames,
@@ -647,9 +679,11 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
             retry_on_oom=bool(retry_on_oom),
         )
         generated_audio = latent.pop("generated_audio", None)
+        if isinstance(images, Path):
+            video_port, images = images, None
         return sampler_outputs(latent, audio, video_vae, return_images=return_images, images=images,
                                audio_vae=audio_vae, audio_latent=generated_audio,
-                               vae_cache=vae_cache, decode_images=decode_images)
+                               vae_cache=vae_cache, decode_images=decode_images, video=video_port)
 
     # Replay bypasses Tela's reference encoder. Validate files before loading CLIP.
     if refmod_entries:
@@ -701,4 +735,4 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
     if preserved_audio is None:
         out_audio = trim_decoded_audio(out_audio, frames)
     return sampler_outputs(refined, out_audio, video_vae, return_images=return_images, vae_cache=vae_cache,
-                           audio_vae=audio_vae, audio_latent=audio_latent, decode_images=decode_images)
+                           audio_vae=audio_vae, audio_latent=audio_latent, decode_images=decode_images, video=video_port)

@@ -121,9 +121,12 @@ class SamplerNodeTest(unittest.TestCase):
         schema = v2.TelaFL2VASamplerV2.define_schema()
         self.assertEqual([port["id"] for port in schema.inputs], [
             "model", "prompt", "samples", "references", "options", "start_from", "seed", "steps", "sampler",
-            "scheduler", "denoise", "video_shift", "audio_shift", "sigmas", "sampler_override",
+            "scheduler", "denoise", "video_shift", "audio_shift", "sigmas", "sampler_override", "output_mode",
         ])
         self.assertTrue(schema.inputs[1]["force_input"])
+        # Output Mode is appended last and optional, so saved V2 graphs keep their widget order and load as images.
+        self.assertTrue(schema.inputs[-1]["optional"])
+        self.assertEqual([port["id"] for port in schema.outputs], ["video_latent", "audio", "images", "av_latent", "video"])
         model = v2.TelaH3Models.execute("ckpt", "encoder", "video", "audio").args[0]
         settings = v2.TelaRuntimeSettings.execute(vram_budget="8gb").args[0]
         windows = v2.TelaWindowSettings.execute(window_frames=124, window_overlap=22, window_blend="warmup",

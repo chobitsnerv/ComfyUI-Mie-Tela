@@ -69,6 +69,22 @@ def memory_input(name, presets, amount):
     ], tooltip="Auto follows Tela. Custom supports up to 1024 GB.")
 
 
+def output_mode_values(mode):
+    """Normalize the Output Mode control (a DynamicCombo dict, a plain mode, or absent on old workflows)."""
+    if isinstance(mode, dict):
+        crf = mode.get("video_crf", 17)
+        if type(crf) is not int or not 0 <= crf <= 51:
+            raise ValueError("Video Quality (CRF) must be an integer from 0 to 51.")
+        mode, values = mode.get("output_mode", "images"), {"video_crf": crf}
+    else:
+        values = {}
+    if mode is None:
+        mode = "images"
+    if mode not in ("images", "video_file"):
+        raise ValueError("Output Mode must be images or video_file.")
+    return {"output_mode": mode, **values}
+
+
 def runtime_values(settings):
     values = dict(settings)
     for name, presets in (("vram_budget", VRAM_PRESETS), ("ram_budget", ["auto"])):
@@ -687,14 +703,24 @@ class TelaSamplerV2(TelaRuntimeNode):
                 io.Sigmas.Input("sigmas", display_name="Sigmas", optional=True, tooltip="Overrides scheduler and step count."),
                 io.Sampler.Input("sampler_override", display_name="Sampler Override", optional=True,
                                  tooltip="Connect KSamplerSelect set to Euler, LCM or res_multistep."),
+                io.DynamicCombo.Input("output_mode", display_name="Output Mode", optional=True, options=[
+                    io.DynamicCombo.Option("images", []),
+                    io.DynamicCombo.Option("video_file", [
+                        io.Int.Input("video_crf", display_name="Video Quality (CRF)", default=17, min=0, max=51,
+                                     tooltip="Constant rate factor for libx264, constant quality for h264_nvenc. Lower is better."),
+                    ]),
+                ], tooltip="images (default) returns IMAGE frames. video_file encodes the clip with its audio inside the Tela "
+                           "worker and returns it on the Video File output, with Start From set to empty latent; chain "
+                           "Tela Video Encoding Options to pick the codec."),
             ],
-            outputs=sampler_output_ports(include_images=True),
+            outputs=sampler_output_ports(include_images=True, include_video=True),
         )
 
     @classmethod
     def execute(cls, model, prompt, samples, references=None, options=None, **sampling):
         if options and "media" in options:
             raise ValueError("Connect Runtime Settings before the image, upscaler or Viggle options branch to this H3 sampler.")
+        sampling.update(output_mode_values(sampling.pop("output_mode", None)))
         settings = {**(options or {}), **DEFAULT_SAMPLING, **sampling}
         return sample_h3(model_type=cls.mode, prompt=prompt, samples=samples,
                          strict_runtime_options=True,

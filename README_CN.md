@@ -22,13 +22,14 @@
 
 ## 更新历史
 
-### 未发布 · 内存不足重试、资源观测、引擎提示、非 ASCII 路径与残留进程
+### 未发布 · 内存不足重试、资源观测、引擎提示、非 ASCII 路径、残留进程与视频文件输出
 
 - **Retry After Out Of Memory**（默认开启，**Tela Runtime Settings** 的高级选项）。Tela 报告显存或主机内存不足时，插件会再运行一次该任务：卸载全部 ComfyUI 模型、关闭实时预览。显存不足时 **VRAM Budget** 减 512 MiB（`auto` 预算改为卸载后的空闲显存减 512 MiB，不低于 2 GiB）；主机内存不足时改为关闭 **Preload Codecs**，因为 Tela 的 `--ram-budget` 是上限，Tela 自己的报错要求调高而不是调低。覆盖 H3 常驻进程、一次性原生进程和 `tela render` 命令行节点（Ideogram、Viggle、放大器、RefVSR、H3 Image、V1 渲染器）；Create RefMod 不变。控制台记录收紧后的方案，第一次尝试的日志保留为 `*.attempt1.log`，第二次失败的报错会注明已重试。预算收紧可能让 Tela 对片段分窗，需要输出与原方案完全一致时请关闭该开关。已保存的工作流加载后开关为开。尚未在 GPU 上实测（待实测）。
 - **资源观测。** Tela 进程运行期间，插件每半秒采样一次该 GPU 的空闲显存和主机空闲内存，按进度阶段（encode、sample、decode；命令行节点不报告阶段时记为 `render`）保留最低值。任务结束后控制台打印 `Resource minima for …`，列出最紧张的阶段，日志里有 Tela 自己的 `peak_vram` 时一并给出；**Tela Check Runtime** 新增 `Recent renders` 一行，列出本次 ComfyUI 会话最近三次渲染，JSON 结果保留最近十次。采样来自 ComfyUI 进程（`torch.cuda.mem_get_info`、`psutil`），因此包含 ComfyUI 自己的模型；渲染本身不受影响。当 Tela 的分窗计划与请求不符时控制台也会提醒，例如 **Force Single Pass** 的片段因超出 **VRAM Budget** 被 Tela 自动分窗，或手动窗口帧数被取整到 Tela 的潜变量网格（17k+5 帧）。节点无改动。GPU 行为待实测。
 - **Tela 的警告显示到页面。** Tela 以警告形式写出的日志行（`tela: warning: …`，含自动分窗；v0.5.19 与 v0.5.20 为 `tela: context windowing enabled`）、`[tela:warn] GPU monitoring` 提示和 `[tela:perf:strict]` 错误，现在会在任务运行时以 toast 显示在 ComfyUI 页面上，控制台仍保留完整日志；`[tela:perf:warn]` 性能提示只收集不弹出。插件自己的渲染警告（内存不足重试、分窗计划与请求不符）走同一通道。**Tela Check Runtime** 在 `Recent engine notices` 一行和面板中列出本次 ComfyUI 会话的提示（重复行只计一次，最多保留 50 条）。节点无改动。GPU 行为待实测。
 - **常驻进程支持 Windows 代码页之外的模型路径。** Tela 的 DLL 会把模型路径转回窄字符串用于缓存标识和错误文本，遇到系统 ANSI 代码页无法表示的字符（例如英文 Windows 上的中文目录，或任何位置的 emoji）会失败（Win32 错误 1113）；插件以前直接报 `cannot represent the … path in the current ANSI code page`。现在这类路径会以同一文件的 ASCII 别名交给 Tela：卷保留 8.3 短名时用短名，否则在 `<盘符>:\MieTelaAlias`（或 `%ProgramData%`、`%LOCALAPPDATA%`、`%TEMP%`）建硬链接，仅目录含非 ASCII 字符时则对其目录建 junction。不复制、不移动文件；别名记录在旁边的 `manifest.json`，模型删除后自动清理。代码页能表示的路径、`tela render` 命令行节点和 Linux 不受影响。无法建立别名时，错误信息列出尝试过的方式。详见[模型文件](#模型文件)。尚未用真实 DLL 实测（待实测）。
 - **列出残留的 Tela 进程，但绝不自动结束。** ComfyUI 崩溃后残留的 `tela.exe` 渲染进程或常驻进程（`python latent_worker.py --worker`）会继续占用显存。**Tela Check Runtime** 现在列出不是本次 ComfyUI 会话启动的 Tela 进程，显示启动时间和 NVIDIA 驱动报告的显存占用（如有），并为每一项提供 **End process** 按钮。按钮需连点两次，只能在服务器本机的浏览器中使用，服务端结束前会重新核对进程 ID 和启动时间。本会话自己的进程（常驻 worker、进行中的渲染）标记为已占用，不能在此结束。详见[确认采样实际使用的运行时](#确认采样实际使用的运行时)。尚未用真实残留进程实测（待实测）。
+- **V2 采样器新增 Output Mode `video_file`。** 末尾新增控件 **Output Mode**（默认 `images`，可选 `video_file`）和末尾新增输出 **Video File**。选择 `video_file` 时，Tela 常驻进程把解码后的帧每 8 帧一组直接送入 ffmpeg，连同生成的音频写成 MP4（libx264，CRF 取自 **Video Quality**，`yuv420p`、BT.709、AAC 192k、`+faststart`）；帧不再变成 IMAGE 张量，1080p、480 帧的片段约省下 12 GB 主机内存和 npz 往返。串入 **Tela Video Encoding Options** 可选 `h264_nvenc` 或 libx264 预设，该节点在此模式下不再对 H3 采样器报错。仅支持 **Start From** 为 `empty latent`（单段与原生 M+N）；二采沿用 `images`，因为 Tela 的回放只返回潜变量并由 ComfyUI 解码。`video_file` 模式下 IMAGE 输出被阻断，`images` 模式下 Video File 输出被阻断。旧工作流按 `images` 加载。需要 ffmpeg（见 Check Runtime）。GPU 行为待实测。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -103,7 +104,7 @@
 - [Ideogram Canvas](example_workflows/Tela%20Ideogram%20Canvas%20V2.json) 可用白色遮罩局部重绘，也可断开遮罩对整图做图生图。画布决定尺寸，额外的参考图单独接入。
 - [RefVSR 放大已有视频](example_workflows/Tela%20RefVSR%20Video%20V2.json) 和 [Ref2VA 生成并放大](example_workflows/Tela%20Ref2VA%20RefVSR%20V2.json) 都要配套使用 [TaoMate-RefVSR](https://huggingface.co/TaoLiveAIGC/TaoMate-RefVSR) 的两个文件。将 `adapter.safetensors` 放入 `models/loras/TaoMate-RefVSR/`，将 `upsampler.safetensors` 放入 `models/latent_upscale_models/TaoMate-RefVSR/`。RefVSR Settings 的 1 或 2 步只控制放大后的精修，原来的 Pika 4+2 仍用 Native Upscale Settings。RefVSR 的精修步默认由 Tela 用 Euler 执行；Tela v0.5.26 起，RefVSR Settings 可选的 `refine_sampler` 可改为其他求解器，`same` 即保持该默认。
 
-**Tela Video Encoding Options** 控制 Tela 直接写出的视频，可选择 `auto`、`h264_nvenc` 或 `libx264`。H3 采样器输出图像帧，后面的 ComfyUI 保存节点自行决定编码。
+**Tela Video Encoding Options** 控制 Tela 直接写出的视频，可选择 `auto`、`h264_nvenc` 或 `libx264`；V2 H3 采样器的 **Output Mode** 为 `video_file` 时同样生效。`images` 模式下 H3 采样器输出图像帧，后面的 ComfyUI 保存节点自行决定编码。
 
 ### 0.22.1 更新 · 复用 RefMod 参考素材
 
@@ -248,6 +249,7 @@ Linux x86_64 下，cu128 和 cu134 的 Tela 0.5.20、0.5.22 现在分别安装�
 | --- | --- | --- |
 | 文生视频 | FL2VA [V2](example_workflows/Tela%20FL2VA%20Sampler%20V2.json) · [V1](example_workflows/Tela%20FL2VA%20Sampler.json) | 留空首尾帧，直接输入提示词。 |
 | 查看采样预览、调整显存预算 | FL2VA 预览 [V2](example_workflows/Tela%20FL2VA%20Preview%20and%20VRAM%20Budget%20V2.json) | 沿用基础示例的 Pika 六步设置，按显卡容量调整显存预算。 |
+| 不经 IMAGE 帧直接保存视频文件 | FL2VA 视频文件 [V2](example_workflows/Tela%20FL2VA%20Video%20File%20V2.json) | 把 **Output Mode** 设为 `video_file`：Tela 常驻进程写出 MP4，**Save Video** 原样保存。需要 ffmpeg。 |
 | 使用 CFG、负面提示词和分层引导 | [Guidance Settings V2](example_workflows/Tela%20Guidance%20Settings%20V2.json) | 基础模型、Euler 20 步、CFG 3、zero-star。 |
 | 图生视频、首尾帧生视频 | [FL2VA V2](example_workflows/Tela%20FL2VA%20Sampler%20V2.json) | 沿用文生视频工作流。将加载的图片接到 **Tela FL2VA References** 的 **First Frame**，需要指定结尾时再接 **Last Frame**。 |
 | 全能参考生视频 | Ref2VA [V2](example_workflows/Tela%20Ref2VA%20Sampler%20V2.json) · [V1](example_workflows/Tela%20Ref2VA%20Sampler.json) | 示例接了两张图、一个引导视频和一条 **Keep Audio** 音轨。换成自己的素材，断开不用的输入，并同步修改提示词中的参考编号。 |
@@ -590,6 +592,8 @@ ComfyUI 的「卸载所有模型和缓存」也会释放 Tela，当前工作流�
 
 在 **Tela Runtime Settings** 设置 RAM Budget，展开高级选项可设置 Preload Codecs。一采、二采可共用同一条 `options`。旧工作流缺少这两个参数时，一采沿用 Tela 默认值和环境变量。
 
+**V2 采样器的 Output Mode `video_file`** 让长片段不进主机内存。`images` 模式下 Tela 常驻进程把解码帧写入结果文件，采样器再转成浮点 IMAGE 张量：1080p、480 帧约占文件 3 GB、张量 12 GB，之后才由 Save Video 编码。`video_file` 模式下常驻进程把帧每 8 帧一组送入 ffmpeg，在 **Video File** 输出上返回一个 MP4，Save Video 节点原样保存。**Video Quality (CRF)** 默认 17；串入 **Tela Video Encoding Options** 可选 `h264_nvenc` 或其他 libx264 预设。该模式需要 ffmpeg 和 ffprobe（Check Runtime 可安装），且 **Start From** 须为 `empty latent`；二采由 ComfyUI 解码，沿用 `images`。GPU 行为待实测。
+
 | 选项 | 使用建议 |
 |---|---|
 | **Preload Codecs** | 一采和原生放大时，`default` 沿用 Tela 配置（含 `TELA_PRELOAD_CODECS`），`on` 请求 Tela 将自己的文本编码器和 VAE 留在系统内存，`off` 关闭预加载。这个开关不控制 ComfyUI 单独加载的编码器和 VAE。 |
@@ -899,6 +903,7 @@ Blackwell 用户还可选 NVFP4 主模型和 NVFP4 AWQ 编码器，加上两份 
 | [FL2VA 小型编码器 V2](example_workflows/Tela%20FL2VA%20Plato%20Key%20V2.json) | 用 Qwen3-VL 2B 和配套 Plato Key 运行 Pika 六步文生视频。 |
 | [H3 小型编码器独立二采 V2](example_workflows/Tela%20H3%20Plato%20Key%20Two%20Stage%20V2.json) | Ref2VA 一采与 FL2VA 独立二采使用同一套未量化 2B 编码器和 Ridge 投影。 |
 | [FL2VA 实时预览和显存预算 V2](example_workflows/Tela%20FL2VA%20Preview%20and%20VRAM%20Budget%20V2.json) | 自定义预算为 7230 MB，把 **Preview Frames** 设为大于 1 可预览动作。 |
+| [FL2VA 视频文件输出 V2](example_workflows/Tela%20FL2VA%20Video%20File%20V2.json) | 沿用 Pika 六步设置，**Output Mode** 为 `video_file`：常驻进程写出带音频的 MP4，Save Video 原样保存（format 与 codec 保持 `auto`）。串入 **Tela Video Encoding Options** 可选 `h264_nvenc`。需要 ffmpeg。 |
 | [Ref2VA 全能参考 V2](example_workflows/Tela%20Ref2VA%20Sampler%20V2.json) | 在一个节点中叠加 Pika 和角色替换 LoRA，接入双图、引导视频，并通过 **Keep Audio** 保留独立音轨。 |
 | [Ref2VA 视频伴音 V2](example_workflows/Tela%20Ref2VA%20Video%20Audio%20V2.json) | 给引导视频搭配一份独立声样，切换仅参考画面和同时参考伴音两种用法。 |
 | [Ref2VA 三路参考音频 V2](example_workflows/Tela%20Ref2VA%20Three%20Audio%20References%20and%20Sampler%20Override%20V2.json) | 使用 `res_multistep`、自定义 SIGMAS 和匹配的 Ref2V 四步 LoRA。 |
