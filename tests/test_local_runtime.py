@@ -205,10 +205,13 @@ class LocalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         original = self.install.runtime_selection(self.runtime)
         started = asyncio.Event()
         stopped = asyncio.Event()
+        ranges = []
+        partial = self.install.partial_path(self.runtime, release)
 
         @asynccontextmanager
         async def request(session, url, **kwargs):
             self.assertEqual(url, release["url"])
+            ranges.append(session.headers.get("Range"))
 
             async def chunks(size):
                 yield archive[:16]
@@ -220,7 +223,9 @@ class LocalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 started.set()
                 if phase == "connecting":
                     await asyncio.sleep(30)
-                yield SimpleNamespace(url=SimpleNamespace(scheme="https"), content_length=len(archive),
+                # A real response carries these; the server here ignores Range and answers with the whole body.
+                yield SimpleNamespace(url=SimpleNamespace(scheme="https"), status=200, content_length=len(archive),
+                                      headers={"Content-Length": str(len(archive))}, raise_for_status=lambda: None,
                                       content=SimpleNamespace(iter_chunked=chunks))
             finally:
                 stopped.set()
@@ -264,10 +269,17 @@ class LocalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await client.post(cancel, headers=token)).status, 409)
                     self.assertEqual(original, self.install.runtime_selection(self.runtime))
                     self.assertFalse(list(self.runtime.glob("install-*")))
+                    # Cancelling mid-body keeps the partial file for the next attempt to resume.
+                    self.assertEqual(partial.exists(), phase == "download")
+                    if phase == "download":
+                        self.assertEqual(partial.stat().st_size, 16)
                     verify.assert_not_called()
                     old_token = token
         verify.assert_called_once()
         self.assertEqual(self.install.runtime_selection(self.runtime)["active"], release["version"])
+        # The retry asked to resume; the server's full 200 answer restarted the file, which then verified.
+        self.assertEqual(ranges, [None, None, "bytes=16-"])
+        self.assertFalse(partial.exists())
 
     async def test_verified_offline_import_and_bad_upload_keep_current_runtime(self):
         release = json.loads((ROOT / "runtime_release.json").read_text())["win32"][0]

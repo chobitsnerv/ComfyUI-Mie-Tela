@@ -14,7 +14,7 @@ const app = { registerExtension(ext) { extension = ext; } };
     } };
     const source = read("../js/runtime_status.js");
     const ctx = { api, AbortSignal };
-    runInNewContext(source.slice(source.indexOf("function downloadControl("), source.indexOf("function showProgress(")), ctx);
+    runInNewContext(source.slice(source.indexOf("function downloadControl("), source.indexOf("async function readEvents(")), ctx);
     const panel = { transfer: { hidden: true }, stopDownload: {}, cancelError: {} };
     const node = { size: [360], computeSize: () => [360, 150], setSize() {}, setDirtyCanvas() {} };
     const render = (phase, token) => ctx.downloadControl(node, panel, {phase, token});
@@ -36,6 +36,16 @@ const app = { registerExtension(ext) { extension = ext; } };
     render("checksum");
     assert.equal(panel.transfer.hidden, true);
     assert.equal(panel.stopDownload.onclick, null);
+    // A resumed transfer says so, and cancelling no longer promises to remove the partial file.
+    const progress = { preview: {}, phase: {}, progress: { removeAttribute() {} } };
+    const MiB = 1024 * 1024;
+    ctx.showProgress(progress, { phase: "download", received: 1.5 * MiB, total: 3 * MiB });
+    assert.equal(progress.phase.textContent, "Downloading… 1.5 MiB / 3.0 MiB");
+    ctx.showProgress(progress, { phase: "download", received: 1.5 * MiB, total: 3 * MiB, resumed: MiB });
+    assert.equal(progress.phase.textContent, "Resuming download… 1.5 MiB / 3.0 MiB");
+    assert.deepEqual([progress.progress.max, progress.progress.value], [3 * MiB, 1.5 * MiB]);
+    ctx.showProgress(progress, { phase: "cancelling" });
+    assert.match(progress.phase.textContent, /partial file stays/);
 }
 {
     const name = "MieTelaLoadLatentFromOutput";

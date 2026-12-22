@@ -23,11 +23,12 @@ from .backend import (
     resource_history, runtime_cache_key, runtime_root,
 )
 from .install import (
-    approved_runtime_releases, cuda_build_error, detect_cuda_driver_version, format_cuda_driver_version,
-    installed_runtimes, load_runtime_release, managed_runtime, previous_runtime, required_runtime_files,
-    rollback_runtime, runtime_build, runtime_selection, update_runtime, verify_runtime,
-    discard_archive, windows_access_error,
-    MANUAL_RUNTIME, activate_runtime, archive_sha256, install_runtime, runtime_catalog, runtime_key, write_selection,
+    activate_runtime, approved_runtime_releases, archive_sha256, cuda_build_error, detect_cuda_driver_version,
+    discard_archive, discard_partial, format_cuda_driver_version, install_runtime, installed_runtimes,
+    load_runtime_release, managed_runtime, MANUAL_RUNTIME, partial_download, PARTIAL_SUFFIX, previous_runtime,
+    read_partial, required_runtime_files, response_plan, resume_headers, rollback_runtime, runtime_build,
+    runtime_catalog, runtime_key, runtime_selection, update_runtime, verify_runtime, windows_access_error,
+    write_partial_state, write_selection,
 )
 from .nodes import normalize_prompt_model_paths
 from .media_tools import TOOLS, install_tools, media_permission_hint, media_status, package as media_package
@@ -93,6 +94,16 @@ DOCTOR_GPU_KEYS = ("name", "cc", "support", "kernel_image_ok", "kernel_image_err
                    "driver_version", "runtime_version", "unified")
 
 
+def describe_partial(partial):
+    """One status line for an unfinished runtime download that the next update resumes."""
+    received = partial["received"] / 2**20
+    size = f"{received:.1f} of {partial['total'] / 2**20:.1f} MiB" if partial["total"] else f"{received:.1f} MiB"
+    archive = Path(partial["path"]).name
+    if archive.endswith(PARTIAL_SUFFIX):
+        archive = archive[:-len(PARTIAL_SUFFIX)]
+    return f"Partial download kept: {size} of {archive} in .runtime. Update Tela resumes it."
+
+
 def check_runtime_status(on_progress=None):
     result = _check_engine(on_progress)
     root = Path(__file__).resolve().parent
@@ -134,6 +145,9 @@ def _check_engine(on_progress=None):
         elif release is not None:
             result["download"] = {"official": release["url"],
                                   "archive": release["name"], "directory": str(root)}
+        if partial := partial_download(runtime_dir, release):
+            result["partial_download"] = partial
+            result["status"] += "\n" + describe_partial(partial)
         return result
 
     if on_progress:
@@ -185,6 +199,9 @@ def _check_engine(on_progress=None):
         lines.append("Tela reports this GPU architecture as unsupported. Renders may fail; see Tela's supported GPUs.")
     notice = external_notice(source)
     lines.append(notice or f"Runtime source: {source}")
+    partial = partial_download(runtime_dir, release)
+    if partial:
+        lines.append(describe_partial(partial))
     if source == "manual":
         summary += " · Local executable"
     result = {"runtime_ready": True, "summary": summary, "status": "\n".join(lines), "_executable": executable,
@@ -195,6 +212,8 @@ def _check_engine(on_progress=None):
                          "tools": gpu.get("tools") or {}}}
     if build:
         result["active_build"] = build
+    if partial:
+        result["partial_download"] = partial
     if previous := previous_runtime(installed, runtime_selection(runtime_dir)):
         result["previous_version"] = previous[1]["version"]
         result["previous_build"] = runtime_build(previous[1])
@@ -386,6 +405,10 @@ def local_runtime_status(on_progress, *, action, archive=None):
             discard_archive(archive)
 
 
+# Runtime archives come over HTTPS only. Tests widen this to reach a local test server.
+DOWNLOAD_SCHEMES = ("https",)
+
+
 class ChangeCancelled(Exception):
     pass
 
@@ -412,14 +435,20 @@ class RuntimeJob:
         self.changed.set()
         self.changed = asyncio.Event()
 
-    async def download(self, url, archive):
-        """Only the transfer is interruptible. The installer owns staging and cleanup."""
+    async def download(self, url, archive, partial=None):
+        """Only the transfer is interruptible. The installer owns staging and cleanup.
+
+        The body goes to the partial file next to the installed runtimes (install.partial_path) and moves to
+        archive once complete. A cancelled or dropped transfer leaves the partial file and its .json state
+        behind, and the next update resumes it with Range and If-Range; install.download_archive follows the
+        same rules for the command-line installer."""
         parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.hostname:
+        if parsed.scheme not in DOWNLOAD_SCHEMES or not parsed.hostname:
             raise ValueError("Tela runtime downloads require an HTTPS URL.")
+        partial = Path(partial) if partial is not None else archive.with_name(archive.name + PARTIAL_SUFFIX)
         self.transfer = asyncio.current_task()
         self.publish({"event": "progress", "phase": "connecting"})
-        received = 0
+        received = resumed = total = 0
         progress_timer = None
         loop = asyncio.get_running_loop()
 
@@ -427,29 +456,57 @@ class RuntimeJob:
             nonlocal progress_timer
             progress_timer = None
             if self.event.get("phase") != "cancelling":
-                self.publish({"event": "progress", "phase": "download", "received": received, "total": total})
+                event = {"event": "progress", "phase": "download", "received": received, "total": total}
+                if resumed:
+                    event["resumed"] = resumed
+                self.publish(event)
+
+        def finish():
+            os.replace(partial, archive)
+            discard_partial(partial)
 
         try:
             timeout = ClientTimeout(total=None, connect=60, sock_read=60)
-            async with ClientSession(timeout=timeout, trust_env=True, auto_decompress=False,
-                                     headers={"Accept-Encoding": "identity"}) as session:
-                async with session.get(url, raise_for_status=True) as response:
-                    if response.url.scheme != "https":
-                        raise RuntimeError("Tela runtime downloads require HTTPS.")
-                    total = response.content_length or 0
-                    report_download()
-                    with archive.open("wb") as target:
-                        async for chunk in response.content.iter_chunked(256 * 1024):
-                            # Finish the current disk write before closing or removing the file.
-                            write = loop.run_in_executor(None, target.write, chunk)
-                            try:
-                                await asyncio.shield(write)
-                            except asyncio.CancelledError:
-                                await write
-                                raise
-                            received += len(chunk)
-                            if progress_timer is None:
-                                progress_timer = loop.call_later(.2, report_download)
+            for attempt in range(2):
+                received, state = read_partial(partial, url)
+                headers = {"Accept-Encoding": "identity", **resume_headers(received, state)}
+                async with ClientSession(timeout=timeout, trust_env=True, auto_decompress=False,
+                                         headers=headers) as session:
+                    async with session.get(url) as response:
+                        if response.url.scheme not in DOWNLOAD_SCHEMES:
+                            raise RuntimeError("Tela runtime downloads require HTTPS.")
+                        if response.status == 416 and received and attempt == 0:
+                            plan = "retry"
+                        else:
+                            response.raise_for_status()
+                            plan, total = response_plan(response.status, response.headers, received)
+                        if plan == "retry":
+                            if attempt:
+                                raise RuntimeError("Tela download failed: the server did not continue the partial file.")
+                            logger.info("Tela download: the server could not continue %s; starting over", partial.name)
+                            discard_partial(partial)
+                            continue
+                        if plan == "restart":
+                            received = 0
+                        resumed = received
+                        write_partial_state(partial, url, response.headers, total)
+                        report_download()
+                        with partial.open("ab" if plan == "append" else "wb") as target:
+                            async for chunk in response.content.iter_chunked(256 * 1024):
+                                # Finish the current disk write before closing or removing the file.
+                                write = loop.run_in_executor(None, target.write, chunk)
+                                try:
+                                    await asyncio.shield(write)
+                                except asyncio.CancelledError:
+                                    await write
+                                    raise
+                                received += len(chunk)
+                                if progress_timer is None:
+                                    progress_timer = loop.call_later(.2, report_download)
+                        if total and received != total:
+                            raise RuntimeError(f"Tela download ended after {received} of {total} bytes. "
+                                               "Run Update Tela again to resume it.")
+                        break
         except asyncio.CancelledError:
             raise ChangeCancelled from None
         except (ClientError, asyncio.TimeoutError) as error:
@@ -458,14 +515,15 @@ class RuntimeJob:
             if progress_timer is not None:
                 progress_timer.cancel()
             self.transfer = None
+        await loop.run_in_executor(None, finish)
         self.publish({"event": "progress", "phase": "checksum"})
 
     async def run(self, operation):
         loop = asyncio.get_running_loop()
 
-        def download(url, archive, on_progress):
+        def download(url, archive, on_progress, partial=None):
             # Wait for the coroutine to unwind before leaving install_runtime's staging directory.
-            asyncio.run_coroutine_threadsafe(self.download(url, archive), loop).result()
+            asyncio.run_coroutine_threadsafe(self.download(url, archive, partial), loop).result()
 
         def report(event):
             loop.call_soon_threadsafe(self.publish, event)

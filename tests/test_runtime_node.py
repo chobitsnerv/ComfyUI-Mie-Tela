@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import ntpath
@@ -65,6 +66,88 @@ class RuntimeUpdateStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(primary["enabled"])
         self.assertFalse(alternate["enabled"])
         self.assertIn("CUDA 13.0", alternate["reason"])
+
+    async def test_panel_download_resumes_after_a_dropped_connection(self):
+        runtime_node = load_plugin_module("runtime_node")
+        payload = bytes(range(256)) * 4096  # 1 MiB
+        cut = 300 * 1024
+        ranges = []
+
+        async def serve(request):
+            ranges.append(request.headers.get("Range"))
+            if ranges[-1]:
+                start = int(ranges[-1].split("=")[1].rstrip("-"))
+                return web.Response(body=payload[start:], status=206, headers={
+                    "Content-Range": f"bytes {start}-{len(payload) - 1}/{len(payload)}", "ETag": '"v1"'})
+            response = web.StreamResponse(headers={"Content-Length": str(len(payload)), "ETag": '"v1"'})
+            await response.prepare(request)
+            await response.write(payload[:cut])
+            request.transport.close()  # The connection drops before the body is complete.
+            return response
+
+        app = web.Application()
+        app.router.add_get("/tela.zip", serve)
+        with tempfile.TemporaryDirectory() as folder:
+            archive = pathlib.Path(folder) / "tela.zip"
+            partial = archive.with_name("tela.zip.part")
+            job = runtime_node.RuntimeJob("status", lambda report: {"runtime_ready": True, "status": ""})
+            await job.task
+            events = []
+            publish = job.publish
+            job.publish = lambda event: (events.append(event), publish(event))
+            with patch.object(runtime_node, "DOWNLOAD_SCHEMES", ("http", "https")):
+                async with TestServer(app) as server:
+                    url = str(server.make_url("/tela.zip"))
+                    with self.assertRaisesRegex(RuntimeError, "Tela download failed"):
+                        await job.download(url, archive, partial)
+                    self.assertEqual(partial.stat().st_size, cut)
+                    state = json.loads(partial.with_name("tela.zip.part.json").read_text(encoding="utf-8"))
+                    self.assertEqual((state["url"], state["etag"], state["total"]), (url, '"v1"', len(payload)))
+                    self.assertFalse(archive.exists())
+                    await job.download(url, archive, partial)
+            self.assertEqual(ranges, [None, f"bytes={cut}-"])
+            self.assertEqual(archive.read_bytes(), payload)
+            self.assertFalse(partial.exists())
+            self.assertFalse(partial.with_name("tela.zip.part.json").exists())
+            resumed = [event for event in events if event.get("resumed")]
+            self.assertEqual((resumed[0]["received"], resumed[0]["total"]), (cut, len(payload)))
+            self.assertEqual(events[-1], {"event": "progress", "phase": "checksum"})
+
+    async def test_cancelled_panel_download_keeps_the_partial_file(self):
+        runtime_node = load_plugin_module("runtime_node")
+        payload = bytes(range(256)) * 2048
+        first_chunk_sent = asyncio.Event()
+        release = asyncio.Event()
+
+        async def serve(request):
+            response = web.StreamResponse(headers={"Content-Length": str(len(payload)), "ETag": '"v2"'})
+            await response.prepare(request)
+            await response.write(payload[:256 * 1024])
+            first_chunk_sent.set()
+            await release.wait()
+            return response
+
+        app = web.Application()
+        app.router.add_get("/tela.zip", serve)
+        with tempfile.TemporaryDirectory() as folder:
+            archive = pathlib.Path(folder) / "tela.zip"
+            partial = archive.with_name("tela.zip.part")
+            job = runtime_node.RuntimeJob("status", lambda report: {"runtime_ready": True, "status": ""})
+            await job.task
+            with patch.object(runtime_node, "DOWNLOAD_SCHEMES", ("http", "https")):
+                async with TestServer(app) as server:
+                    transfer = asyncio.create_task(job.download(str(server.make_url("/tela.zip")), archive, partial))
+                    await asyncio.wait_for(first_chunk_sent.wait(), 5)
+                    while partial.stat().st_size < 256 * 1024 if partial.exists() else True:
+                        await asyncio.sleep(.01)
+                    transfer.cancel()
+                    with self.assertRaises(runtime_node.ChangeCancelled):
+                        await transfer
+                    release.set()
+            self.assertEqual(partial.stat().st_size, 256 * 1024)
+            self.assertEqual(json.loads(partial.with_name("tela.zip.part.json").read_text(encoding="utf-8"))["etag"], '"v2"')
+            self.assertFalse(archive.exists())
+            self.assertIsNone(job.transfer)
 
     async def test_update_continues_after_disconnect_and_check_rejoins(self):
         runtime_node = load_plugin_module("runtime_node")

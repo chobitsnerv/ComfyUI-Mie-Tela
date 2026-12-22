@@ -154,6 +154,8 @@ function showResult(node, result) {
     if (result.download) {
         panel.summary.hidden = false;
         panel.summary.textContent = "No usable runtime found. Open Update Tela to choose an installation method.";
+        if (result.partial_download) panel.summary.textContent += " A partial download ("
+            + (result.partial_download.received / (1024 * 1024)).toFixed(1) + " MiB) is kept and resumes there.";
     }
     const media = result.media;
     if (media) {
@@ -321,7 +323,7 @@ function showProgress(panel, event) {
     const messages = {
         waiting: "Waiting for the initiating user to confirm…",
         connecting: "Connecting to the download server…",
-        cancelling: "Cancelling download and removing temporary files…",
+        cancelling: "Cancelling download… the partial file stays in .runtime for the next attempt.",
         picker: "Select bin/tela.exe or bin/tela on the ComfyUI server desktop and confirm the trusted build…",
         checksum: "Verifying archive SHA-256…",
         cuda: "Starting Tela and checking CUDA…",
@@ -337,7 +339,8 @@ function showProgress(panel, event) {
     panel.progress.removeAttribute("value");
     if (event.phase === "download" || (event.phase === "extract" && event.received != null)) {
         const mib = bytes => (bytes / (1024 * 1024)).toFixed(1);
-        const activity = event.phase === "download" ? "Downloading… " : "Extracting Tela… ";
+        const activity = event.phase !== "download" ? "Extracting Tela… "
+            : event.resumed ? "Resuming download… " : "Downloading… ";
         panel.phase.textContent = activity + mib(event.received) + " MiB"
             + (event.total ? " / " + mib(event.total) + " MiB" : "");
         if (event.total) {

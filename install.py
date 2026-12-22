@@ -18,8 +18,9 @@ import sys
 import tarfile
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import sleep
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 import zipfile
 
 
@@ -40,6 +41,9 @@ REQUIRED_LINUX_FILES = ("bin/tela", "lib/libh3.so", *REQUIRED_COMMON_FILES)
 
 CHUNK_SIZE = 4 * 1024 * 1024
 PROGRESS_INTERVAL = 64 * 1024 * 1024
+# An unfinished download waits next to the installed runtimes as <archive>.part plus a .part.json
+# with the URL, the server's validator and the expected size, so the next attempt can resume it.
+PARTIAL_SUFFIX = ".part"
 INSTALLED_RELEASE = "mie-tela-release.json"
 ACTIVE_RELEASE = "mie-tela-active.json"
 MANUAL_RUNTIME = "mie-tela-manual.json"
@@ -389,23 +393,166 @@ def matches_checksum(path, expected):
     return archive_sha256(path) == expected
 
 
-def download_archive(url, path, on_progress=None, *, chunk_size=CHUNK_SIZE):
+def partial_path(runtime_root, release):
+    """Where an unfinished download of this release waits for the next attempt: next to the installed runtimes."""
+    return Path(runtime_root) / (release["name"] + PARTIAL_SUFFIX)
+
+
+def partial_state_path(partial):
+    return partial.with_name(partial.name + ".json")
+
+
+def read_partial(partial, url):
+    """(bytes already received, saved state) of a resumable download of url, or (0, None) when there is none.
+
+    The state must name the same URL, and the file must hold at least one byte and less than the known total."""
+    try:
+        state = json.loads(partial_state_path(partial).read_text(encoding="utf-8"))
+        size = partial.stat().st_size
+    except (OSError, ValueError):
+        return 0, None
+    if not isinstance(state, dict) or state.get("url") != url or size <= 0:
+        return 0, None
+    total = state.get("total")
+    if isinstance(total, int) and total > 0 and size >= total:
+        return 0, None
+    return size, state
+
+
+def write_partial_state(partial, url, headers, total):
+    state = {"url": url, "total": total or 0, "etag": headers.get("ETag") or None,
+             "last_modified": headers.get("Last-Modified") or None}
+    partial_state_path(partial).write_text(json.dumps(state), encoding="utf-8")
+
+
+def resume_headers(received, state):
+    """Range and If-Range for a resumed request; empty for a fresh one.
+
+    If-Range carries the server's ETag, or its Last-Modified date, so a changed file comes back whole (200)
+    instead of as a range of the new content."""
+    if not received or not state:
+        return {}
+    headers = {"Range": f"bytes={received}-"}
+    validator = state.get("etag") or state.get("last_modified")
+    if validator:
+        headers["If-Range"] = validator
+    return headers
+
+
+def content_range(headers):
+    """(first byte, total or None) of a 206 response, or None when its Content-Range is missing or unusable."""
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", (headers.get("Content-Range") or "").strip())
+    if not match:
+        return None
+    return int(match[1]), (None if match[3] == "*" else int(match[3]))
+
+
+def response_plan(status, headers, received):
+    """How to use the server's answer to a (possibly resumed) request: (plan, total bytes).
+
+    "append" continues the partial file (206 starting exactly at the saved byte count), "restart" writes the
+    whole body from zero (200: the server ignored Range or the file changed) and "retry" means this body is
+    unusable (a range starting elsewhere): discard the partial file and ask again without Range."""
+    if status == 206:
+        parsed = content_range(headers)
+        if received and parsed and parsed[0] == received:
+            return "append", parsed[1] or 0
+        return "retry", 0
+    if status == 200:
+        try:
+            total = int(headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        return "restart", total
+    raise RuntimeError(f"Tela download failed: HTTP {status}")
+
+
+def discard_partial(partial):
+    for path in (partial, partial_state_path(partial)):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"[Mie-Tela] Could not remove {path}: {error}", file=sys.stderr, flush=True)
+
+
+def partial_download(runtime_root, release):
+    """The unfinished download of this release that the next update resumes, or None."""
+    if release is None:
+        return None
+    partial = partial_path(runtime_root, release)
+    received, state = read_partial(partial, release["url"])
+    if not received:
+        return None
+    return {"path": str(partial), "received": received, "total": state.get("total") or 0}
+
+
+def receive_body(response, target, received, total, on_progress, chunk_size):
+    """Copy the body into target, counting from the bytes a resumed download already holds."""
+    resumed = received
+    next_progress = (received // PROGRESS_INTERVAL + 1) * PROGRESS_INTERVAL
+    while chunk := response.read(chunk_size):
+        target.write(chunk)
+        received += len(chunk)
+        if on_progress:
+            event = {"event": "progress", "phase": "download", "received": received, "total": total}
+            if resumed:
+                event["resumed"] = resumed
+            on_progress(event)
+        if received >= next_progress:
+            print(f"[Mie-Tela] Downloaded {received // (1024 * 1024)} MiB", flush=True)
+            next_progress += PROGRESS_INTERVAL
+    if total and received != total:
+        raise RuntimeError(f"Tela download ended after {received} of {total} bytes. Run the update again to resume it.")
+
+
+def download_archive(url, path, on_progress=None, *, chunk_size=CHUNK_SIZE, partial=None):
+    """Download url to path, resuming an unfinished attempt kept at partial (<path>.part by default).
+
+    The body lands in the partial file first; its .json sidecar records the URL, validator and size. A
+    connection that drops leaves both in place for the next call, which asks for the remaining bytes with
+    Range and If-Range. A 206 at the saved offset appends, a 200 starts over, and a 416 or a range that
+    starts elsewhere discards the partial file and fetches the whole archive once more. The caller still
+    verifies the finished file against the release SHA-256."""
     parsed = urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("Tela runtime downloads require an HTTPS URL.")
-    print(f"[Mie-Tela] Downloading {url}", flush=True)
-    with urlopen(url, timeout=60) as response, path.open("wb") as target:
-        received = 0
-        next_progress = PROGRESS_INTERVAL
-        total = int(response.headers.get("Content-Length", 0)) if on_progress else 0
-        while chunk := response.read(chunk_size):
-            target.write(chunk)
-            received += len(chunk)
-            if on_progress:
-                on_progress({"event": "progress", "phase": "download", "received": received, "total": total})
-            if received >= next_progress:
-                print(f"[Mie-Tela] Downloaded {received // (1024 * 1024)} MiB", flush=True)
-                next_progress += PROGRESS_INTERVAL
+    partial = Path(partial) if partial is not None else path.with_name(path.name + PARTIAL_SUFFIX)
+    for attempt in range(2):
+        received, state = read_partial(partial, url)
+        headers = resume_headers(received, state)
+        if headers:
+            print(f"[Mie-Tela] Resuming {url} from {received // (1024 * 1024)} MiB", flush=True)
+            request = Request(url, headers=headers)
+        else:
+            print(f"[Mie-Tela] Downloading {url}", flush=True)
+            request = url
+        try:
+            response = urlopen(request, timeout=60)
+        except HTTPError as error:
+            if error.code == 416 and headers and attempt == 0:
+                print("[Mie-Tela] The server could not continue the partial file. Downloading it again.", flush=True)
+                discard_partial(partial)
+                continue
+            raise
+        with response:
+            # Test doubles and plain file objects carry neither a status nor headers: treat them as a full 200.
+            status = getattr(response, "status", None) or 200
+            response_headers = getattr(response, "headers", None) or {}
+            plan, total = response_plan(status, response_headers, received)
+            if plan == "retry":
+                if attempt:
+                    raise RuntimeError("Tela download failed: the server did not continue the partial file.")
+                print("[Mie-Tela] The server answered with a different range. Downloading the archive again.", flush=True)
+                discard_partial(partial)
+                continue
+            if plan == "restart":
+                received = 0
+            write_partial_state(partial, url, response_headers, total)
+            with partial.open("ab" if plan == "append" else "wb") as target:
+                receive_body(response, target, received, total, on_progress, chunk_size)
+        break
+    os.replace(partial, path)
+    discard_partial(partial)
 
 
 def validate_archive_path(name):
@@ -542,7 +689,7 @@ def cleanup_candidates(root, catalog):
                  if os.environ.get(k)]
     if local := manual_executable(root):
         overrides.append(local.resolve())
-    candidates = []
+    candidates = stale_partials(runtime, catalog)
     for directory in runtime.iterdir():
         if (directory in keep or not directory.is_dir() or directory.resolve() != directory
                 or any(path == directory or directory in path.parents or path in directory.parents
@@ -564,6 +711,24 @@ def cleanup_candidates(root, catalog):
     return candidates
 
 
+def stale_partials(runtime, catalog):
+    """Unfinished downloads no approved release would resume: another URL, an unreadable record, or one half missing."""
+    urls = {item["url"] for item in approved_runtime_releases(catalog)}
+    stale = []
+    for path in sorted(runtime.iterdir()):
+        if path.is_dir() or not path.name.endswith((PARTIAL_SUFFIX, PARTIAL_SUFFIX + ".json")):
+            continue
+        partial = path if path.name.endswith(PARTIAL_SUFFIX) else path.with_name(path.name[:-len(".json")])
+        try:
+            state = json.loads(partial_state_path(partial).read_text(encoding="utf-8"))
+            current = isinstance(state, dict) and state.get("url") in urls and partial.is_file()
+        except (OSError, ValueError):
+            current = False
+        if not current:
+            stale.append(path)
+    return stale
+
+
 def cleanup_runtime(root, *, apply=False):
     catalog = load_runtime_release(root)
     if not catalog:
@@ -574,7 +739,10 @@ def cleanup_runtime(root, *, apply=False):
         if apply:
             if directory not in cleanup_candidates(root, catalog):
                 raise RuntimeError(f"Runtime selection changed. Keeping {directory}.")
-            shutil.rmtree(directory)
+            if directory.is_dir():
+                shutil.rmtree(directory)
+            else:
+                directory.unlink()
     print(f"[Mie-Tela] {len(targets)} cleanup candidate(s).")
     return len(targets)
 
@@ -590,6 +758,7 @@ def install_runtime(runtime_root, release, *, offline_archive=None, offline_only
         raise RuntimeError(f"Cannot install Tela 0.5.20 over a recovered 0.5.22 runtime at {destination}.")
     if is_complete(destination, required):
         discard_cached_archive(cached, known)
+        discard_partial(partial_path(runtime_root, release))
         print(f"[Mie-Tela] Runtime already prepared: {destination}", flush=True)
         return destination
 
@@ -616,7 +785,8 @@ def install_runtime(runtime_root, release, *, offline_archive=None, offline_only
             if offline_only:
                 return None
             archive = work / release["name"]
-            (downloader or download_archive)(release["url"], archive, on_progress)
+            (downloader or download_archive)(release["url"], archive, on_progress,
+                                             partial=partial_path(runtime_root, release))
             if not matches_checksum(archive, release["sha256"]):
                 raise RuntimeError("Tela archive SHA-256 does not match the official release.")
         else:
@@ -646,6 +816,7 @@ def install_runtime(runtime_root, release, *, offline_archive=None, offline_only
 
         publish_runtime(staged, destination, required, on_progress)
         discard_archive(archive)
+        discard_partial(partial_path(runtime_root, release))
         if cached != archive:
             discard_cached_archive(cached, known)
         print(f"[Mie-Tela] Runtime ready: {destination}", flush=True)
