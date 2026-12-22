@@ -1,6 +1,7 @@
 """Minimal ComfyUI stubs so unit tests can import node modules outside ComfyUI."""
 from dataclasses import dataclass
 import importlib.util
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -41,6 +42,19 @@ def install_comfy_stubs():
     folder_paths.get_temp_directory = lambda: sandbox.name
     folder_paths.get_output_directory = lambda: sandbox.name
     folder_paths.get_folder_paths = lambda category: []
+
+    def get_save_image_path(filename_prefix, output_dir, image_width=0, image_height=0):
+        import re as _re
+        subfolder, filename = os.path.split(os.path.normpath(filename_prefix))
+        full = os.path.join(output_dir, subfolder)
+        if os.path.commonpath((os.path.abspath(output_dir), os.path.abspath(full))) != os.path.abspath(output_dir):
+            raise Exception("Saving outside the output folder is not allowed.")
+        os.makedirs(full, exist_ok=True)
+        pattern = _re.compile(_re.escape(filename) + r"_(\d+)_")
+        numbers = [int(m[1]) for m in map(pattern.match, os.listdir(full)) if m]
+        return full, filename, max(numbers, default=0) + 1, subfolder, filename_prefix
+
+    folder_paths.get_save_image_path = get_save_image_path
     sys.modules.setdefault("folder_paths", folder_paths)
 
     comfy = types.ModuleType("comfy")

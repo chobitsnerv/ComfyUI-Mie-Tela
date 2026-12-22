@@ -22,7 +22,7 @@
 
 ## 更新历史
 
-### 未发布 · 内存不足重试、资源观测、引擎提示、非 ASCII 路径、残留进程与视频文件输出
+### 未发布 · 内存不足重试、资源观测、引擎提示、非 ASCII 路径、残留进程、视频文件输出与 AV latent 文件
 
 - **Retry After Out Of Memory**（默认开启，**Tela Runtime Settings** 的高级选项）。Tela 报告显存或主机内存不足时，插件会再运行一次该任务：卸载全部 ComfyUI 模型、关闭实时预览。显存不足时 **VRAM Budget** 减 512 MiB（`auto` 预算改为卸载后的空闲显存减 512 MiB，不低于 2 GiB）；主机内存不足时改为关闭 **Preload Codecs**，因为 Tela 的 `--ram-budget` 是上限，Tela 自己的报错要求调高而不是调低。覆盖 H3 常驻进程、一次性原生进程和 `tela render` 命令行节点（Ideogram、Viggle、放大器、RefVSR、H3 Image、V1 渲染器）；Create RefMod 不变。控制台记录收紧后的方案，第一次尝试的日志保留为 `*.attempt1.log`，第二次失败的报错会注明已重试。预算收紧可能让 Tela 对片段分窗，需要输出与原方案完全一致时请关闭该开关。已保存的工作流加载后开关为开。尚未在 GPU 上实测（待实测）。
 - **资源观测。** Tela 进程运行期间，插件每半秒采样一次该 GPU 的空闲显存和主机空闲内存，按进度阶段（encode、sample、decode；命令行节点不报告阶段时记为 `render`）保留最低值。任务结束后控制台打印 `Resource minima for …`，列出最紧张的阶段，日志里有 Tela 自己的 `peak_vram` 时一并给出；**Tela Check Runtime** 新增 `Recent renders` 一行，列出本次 ComfyUI 会话最近三次渲染，JSON 结果保留最近十次。采样来自 ComfyUI 进程（`torch.cuda.mem_get_info`、`psutil`），因此包含 ComfyUI 自己的模型；渲染本身不受影响。当 Tela 的分窗计划与请求不符时控制台也会提醒，例如 **Force Single Pass** 的片段因超出 **VRAM Budget** 被 Tela 自动分窗，或手动窗口帧数被取整到 Tela 的潜变量网格（17k+5 帧）。节点无改动。GPU 行为待实测。
@@ -31,6 +31,7 @@
 - **列出残留的 Tela 进程，但绝不自动结束。** ComfyUI 崩溃后残留的 `tela.exe` 渲染进程或常驻进程（`python latent_worker.py --worker`）会继续占用显存。**Tela Check Runtime** 现在列出不是本次 ComfyUI 会话启动的 Tela 进程，显示启动时间和 NVIDIA 驱动报告的显存占用（如有），并为每一项提供 **End process** 按钮。按钮需连点两次，只能在服务器本机的浏览器中使用，服务端结束前会重新核对进程 ID 和启动时间。本会话自己的进程（常驻 worker、进行中的渲染）标记为已占用，不能在此结束。详见[确认采样实际使用的运行时](#确认采样实际使用的运行时)。尚未用真实残留进程实测（待实测）。
 - **V2 采样器新增 Output Mode `video_file`。** 末尾新增控件 **Output Mode**（默认 `images`，可选 `video_file`）和末尾新增输出 **Video File**。选择 `video_file` 时，Tela 常驻进程把解码后的帧每 8 帧一组直接送入 ffmpeg，连同生成的音频写成 MP4（libx264，CRF 取自 **Video Quality**，`yuv420p`、BT.709、AAC 192k、`+faststart`）；帧不再变成 IMAGE 张量，1080p、480 帧的片段约省下 12 GB 主机内存和 npz 往返。串入 **Tela Video Encoding Options** 可选 `h264_nvenc` 或 libx264 预设，该节点在此模式下不再对 H3 采样器报错。仅支持 **Start From** 为 `empty latent`（单段与原生 M+N）；二采沿用 `images`，因为 Tela 的回放只返回潜变量并由 ComfyUI 解码。`video_file` 模式下 IMAGE 输出被阻断，`images` 模式下 Video File 输出被阻断。旧工作流按 `images` 加载。需要 ffmpeg（见 Check Runtime）。GPU 行为待实测。
 - **ARM64 / DGX Spark 自行编译说明。** [使用本地运行时](#使用本地运行时)新增一节，说明如何在 aarch64 上编译上游运行时并用 Choose tela 或 `TELA_EXECUTABLE` 接入。仅文档，插件不提供构建脚本，ARM64 硬件尚未验证（待实测）。
+- **Tela Save AV Latent 🐑 与 Tela Load AV Latent 🐑。** 把视频 latent（接入 AV Latent 时连同音频 latent）按 Tela 的 `tela_av_latent_v1` 布局存成一个 `.safetensors` 文件到 ComfyUI output，并可读回为 `video_latent` 与 `AV Latent`。同一文件可直接作为 Tela 命令行的 `--canvas`，`tela render --decode=off` 写出的文件也能读取。见[保存后再续接](#保存后再续接)。GPU 待实测。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -477,6 +478,8 @@ RefMod 保存参考素材的潜空间数据。正向提示词仍负责指定角�
 
 默认重叠 39 帧，拼接预览共 209 帧。B 同样会保存两份 latent。继续下一段时，换成这对文件并更新提示词，保持 A 静音。每次只拼接相邻两段。原生文件只保留两路张量，上一段的声音由音频 VAE 重新解码。如需原始 PCM，请另存音轨。
 
+**音画同存一个文件。** **Tela Save AV Latent 🐑** 把接入的 `video_latent` 或 **AV Latent** 按 Tela 的 `tela_av_latent_v1` 布局写成一个 `.safetensors`：`video` 为 `[24, T, H/16, W/16]`，有音频时 `audio` 为 `[32, 2, steps]`，元数据记录插件版本、画布与帧数，并像 Save Latent 一样附带工作流。**Tela Load AV Latent 🐑** 列出 `output` 下的这类文件（含 `tela render --decode=off` 的结果），返回 `video_latent` 与 **AV Latent**；文件没有音频 latent 时 AV 输出被阻断。由于布局就是 Tela 自己的格式，也可以用 `--canvas <文件> --denoise <0..1>` 交给命令行。上文的 `.latent` 读取方式继续可用。
+
 ## 两阶段采样的注意力对比
 
 两个 Tela 采样节点的一采、二采都可以在高级选项中设置 **Attention**。`default` 沿用运行时选择。Tela v0.5.1 在明确指定 checkpoint 时默认使用密集注意力。`dense` 明确关闭 Spark-H3，`spark` 在运行时满足条件时启用 Spark-H3。短序列仍可能走密集注意力。 [Tela 参数说明](https://github.com/sfumato-ai/tela/blob/v0.5.1/docs/cli.md#L714-L715)
@@ -766,6 +769,8 @@ Tela v0.5.19 已在 Windows V9 通过 FL2VA、Ref2VA、两阶段采样和一采�
 | **Tela RefMod Options 🐑** | 查看每个文件的素材数量，分别调节强度和副本数。 |
 | **Tela Segment Sampler 🐑** | 逐段采样，返回视频 latent、音频、AV latent 和渲染调用次数。保留重叠区，方便统一裁切和解码。 |
 | **Tela Continuation Settings 🐑** | 从共用画布计算画面和音频裁切值，同时控制各段的续接模式、历史帧数和画面漂移校正。 |
+| **Tela Save AV Latent 🐑** | 把视频或 AV latent 按 `tela_av_latent_v1` 存成一个 safetensors 到 output，可作为 Tela 命令行的 `--canvas`。 |
+| **Tela Load AV Latent 🐑** | 列出并读取这类文件，返回 `video_latent` 与 `AV Latent`。保存后点 **Refresh Latents**。 |
 | **Tela Add LoRA 🐑** | 选中一个文件后自动出现下一行。每行可独立设置权重（−10 至 10，默认 1）和应用方式。 |
 
 两个采样器都支持 `empty latent` 一采和 `input latent` 二采。将解码后的 `IMAGE` 帧批次和 `AUDIO` 接入 **创建视频**，帧率设为 24，再接 **保存视频**。使用 VideoHelperSuite 时，把 **Video Combine** 的帧率设为 24，并打开 `save_output` 将成片保存到 ComfyUI 的输出目录。`video_latent` 可以接放大或下一阶段采样。

@@ -9,7 +9,8 @@ from comfy_api.latest import io
 SELECT = "Select a .latent file"
 
 
-def output_latents():
+def output_latents(suffix=".latent", accept=None):
+    """Files under ComfyUI output with the suffix, relative POSIX paths, links skipped; accept filters by path."""
     root = Path(folder_paths.get_output_directory()).resolve()
     files = []
     for parent, dirs, names in os.walk(root):
@@ -17,19 +18,19 @@ def output_latents():
         # Don't descend into links or Windows junctions, including cycles.
         dirs[:] = [d for d in dirs if os.path.realpath(directory / d) == str(directory / d)]
         for name in names:
-            if name.lower().endswith(".latent"):
+            if name.lower().endswith(suffix):
                 path = directory / name
-                if not path.is_symlink() and path.is_file():
+                if not path.is_symlink() and path.is_file() and (accept is None or accept(path)):
                     files.append(path.relative_to(root).as_posix())
     return sorted(files, key=str.casefold)
 
 
-def output_path(latent):
-    if not latent or latent == SELECT:
+def output_path(latent, suffix=".latent", placeholder=SELECT):
+    if not latent or latent == placeholder:
         raise ValueError("Save a latent, click Refresh Latents and select a file from output.")
     if (not isinstance(latent, str) or "\x00" in latent or ":" in latent or PureWindowsPath(latent).anchor
-            or ".." in PureWindowsPath(latent).parts or not latent.lower().endswith(".latent")):
-        raise ValueError("Select a relative .latent file inside ComfyUI output.")
+            or ".." in PureWindowsPath(latent).parts or not latent.lower().endswith(suffix)):
+        raise ValueError(f"Select a relative {suffix} file inside ComfyUI output.")
     root = Path(folder_paths.get_output_directory()).resolve()
     path = root / latent
     if path.resolve() != path or not path.is_file():
