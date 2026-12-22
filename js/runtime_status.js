@@ -33,6 +33,10 @@ function mountStatus(node) {
                     <a data-role="mediaLink" target="_blank" rel="noopener noreferrer">original archive</a>.</p>
             </div>
         </div>
+        <div data-role="processes" class="tela-stale-processes" hidden>
+            <p data-role="processesTitle"></p>
+            <ul data-role="processesList"></ul>
+        </div>
         <div data-role="notices" class="tela-engine-notices" hidden>
             <p data-role="noticesTitle"></p>
             <ul data-role="noticesList"></ul>
@@ -104,7 +108,9 @@ function mountStatus(node) {
         hideOnZoom: false,
         getMinHeight: () => {
             if (!panel.transfer.hidden) return 112 + panel.transfer.offsetHeight;
-            if (!panel.notices.hidden) return 135 + panel.notices.offsetHeight + (panel.media.hidden ? 0 : panel.media.offsetHeight);
+            const extras = panel.notices.hidden ? 0 : panel.notices.offsetHeight;
+            if (!panel.processes.hidden) return 135 + panel.processes.offsetHeight + extras + (panel.media.hidden ? 0 : panel.media.offsetHeight);
+            if (!panel.notices.hidden) return 135 + extras + (panel.media.hidden ? 0 : panel.media.offsetHeight);
             if (!panel.media.hidden) return 135 + panel.media.offsetHeight;
             if (!panel.preview.hidden) return Math.max(215, panel.preview.offsetHeight + 55);
             return panel.builds.hidden ? 125 : Math.max(215, panel.builds.offsetHeight + 55);
@@ -126,6 +132,7 @@ function setState(node, state, title, details = "") {
     panel.summary.hidden = true;
     panel.media.hidden = true;
     panel.notices.hidden = true;
+    panel.processes.hidden = true;
     panel.details.textContent = details;
     panel.diagnostic.hidden = !details || state === "error";
     panel.diagnostic.open = false;
@@ -170,6 +177,25 @@ function showResult(node, result) {
             panel.mediaLink.title = media.package.name;
         }
     }
+    const leftovers = (result.tela_processes ?? []).filter(item => !item.owned);
+    if (leftovers.length) {
+        panel.processes.hidden = false;
+        panel.processesTitle.textContent = `Leftover Tela processes (${leftovers.length}) not started by this ComfyUI. `
+            + "End one only if no other ComfyUI or Tela job is using it.";
+        panel.processesList.replaceChildren(...leftovers.map(item => {
+            const entry = document.createElement("li");
+            const label = document.createElement("span");
+            const vram = item.vram_mb == null ? "" : ` · ${(item.vram_mb / 1024).toFixed(1)} GiB VRAM`;
+            label.textContent = `pid ${item.pid} · ${item.name} · started ${formatStart(item.started)}${vram}`;
+            label.title = item.command ?? "";
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = "End process";
+            button.onclick = () => endProcess(node, panel, item, button);
+            entry.append(label, button);
+            return entry;
+        }));
+    }
     const notices = result.engine_notices ?? [];
     if (notices.length) {
         panel.notices.hidden = false;
@@ -188,6 +214,37 @@ function showResult(node, result) {
     }
     node.setSize([node.size[0], node.computeSize()[1]]);
     node.setDirtyCanvas(true, true);
+}
+
+function formatStart(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? (value || "unknown time") : date.toLocaleString();
+}
+
+// Two clicks within six seconds end a leftover process; the server checks the id and start time again.
+async function endProcess(node, panel, item, button) {
+    if (button.dataset.armed !== "1") {
+        button.dataset.armed = "1";
+        button.textContent = `Confirm: end pid ${item.pid}`;
+        setTimeout(() => { button.dataset.armed = ""; button.textContent = "End process"; }, 6000);
+        return;
+    }
+    button.disabled = true;
+    try {
+        const query = new URLSearchParams({action: "end_process", pid: item.pid, started: item.started ?? ""});
+        const response = await api.fetchApi(`/mie/tela/check-runtime?${query}`, {
+            method: "POST", headers: {"X-Mie-Tela-Local": "1"}, signal: AbortSignal.timeout(20000),
+        });
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(data?.status ?? `HTTP ${response.status}`);
+        panel.processesTitle.textContent = `Ended pid ${item.pid}. Checking the runtime again…`;
+        checkRuntime(node);
+    } catch (error) {
+        button.disabled = false;
+        button.dataset.armed = "";
+        button.textContent = "End process";
+        panel.processesTitle.textContent = `Could not end pid ${item.pid}: ${error.message}`;
+    }
 }
 
 function previewChange(node, panel, event) {

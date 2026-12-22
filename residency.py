@@ -397,6 +397,13 @@ def _age(seconds):
     return f"{seconds / 60:.0f} min ago" if seconds >= 60 else f"{seconds:.0f} s ago"
 
 
+def worker_pids():
+    """Process ids of the resident workers that are alive right now."""
+    with _workers_lock:
+        workers = tuple(_workers.values())
+    return [worker.process.pid for worker in workers if worker.process is not None and worker.process.poll() is None]
+
+
 def worker_statistics():
     """Read-only park and close counters per device, oldest device first."""
     with _workers_lock:

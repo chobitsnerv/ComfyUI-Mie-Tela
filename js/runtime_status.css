@@ -51,3 +51,8 @@
 .tela-engine-notices li { margin: 2px 0; overflow-wrap: anywhere; font-size: 11px; }
 .tela-engine-notices li[data-level="error"] { color: #f09a9a; }
 .tela-engine-notices li[data-level="warning"] { color: #e7b56a; }
+.tela-stale-processes { border-top: 1px solid var(--border-color, #45484e); padding-top: 6px; }
+.tela-stale-processes ul { margin: 4px 0 0; padding-left: 18px; }
+.tela-stale-processes li { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin: 2px 0; overflow-wrap: anywhere; font-size: 11px; }
+.tela-stale-processes button { cursor: pointer; flex: none; background: #5c2b1f; color: #fff; }
+.tela-stale-processes button[data-armed="1"] { background: #a23b2a; }

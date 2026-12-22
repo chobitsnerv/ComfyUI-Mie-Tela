@@ -348,6 +348,17 @@ def _keep_first_attempt_log(log_path) -> None:
     except OSError:
         pass
 
+# ---- Live child processes -----------------------------------------------------------------------
+_active_processes = set()
+_active_processes_lock = Lock()
+
+
+def active_process_pids():
+    """Process ids of the Tela subprocesses this ComfyUI session is running right now."""
+    with _active_processes_lock:
+        return set(_active_processes)
+
+
 # ---- Resource observation -----------------------------------------------------------------------
 RESOURCE_SAMPLE_INTERVAL = 0.5
 RESOURCE_HISTORY_SIZE = 10
@@ -1197,6 +1208,8 @@ def run_output_process(
             command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             env=env, cwd=cwd, **popen_kwargs,
         )
+        with _active_processes_lock:
+            _active_processes.add(process.pid)
         try:
             while process.poll() is None:
                 check_interrupted()
@@ -1212,6 +1225,8 @@ def run_output_process(
         finally:
             if process.poll() is None:
                 _terminate_process_tree(process)
+            with _active_processes_lock:
+                _active_processes.discard(process.pid)
 
     sampler.finish(description, log_path)
     _emit_tela_summary(log_path, description)

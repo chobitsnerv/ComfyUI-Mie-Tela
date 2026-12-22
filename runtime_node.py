@@ -32,6 +32,7 @@ from .install import (
 from .nodes import normalize_prompt_model_paths
 from .media_tools import TOOLS, install_tools, media_permission_hint, media_status, package as media_package
 from .residency import describe_worker_statistics, release_all_workers, residency_fallback_reason, worker_statistics
+from .tela_processes import describe_tela_processes, end_tela_process, list_tela_processes
 
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,9 @@ def check_runtime_status(on_progress=None):
         path = media["paths"].get(name, "not found")
         error = media["errors"].get(name)
         result["status"] += f"\n{name}: {path}" + (f" ({error})" if error else "")
+    processes = list_tela_processes()
+    result["tela_processes"] = processes
+    result["status"] += "\n" + describe_tela_processes(processes)
     return result
 
 
@@ -582,6 +586,19 @@ async def check_runtime_endpoint(request):
         job.accepted = action == "confirm"
         job.decision.set()
         return web.json_response({"accepted": job.accepted})
+    if action == "end_process":
+        if request.headers.get("X-Mie-Tela-Local") != "1" or not local:
+            return web.json_response({"status": "End leftover Tela processes from the Check Runtime panel in a browser "
+                                                "on the server itself."}, status=403)
+        try:
+            pid = int(request.query.get("pid", ""))
+        except ValueError:
+            return web.json_response({"status": "A process id is required."}, status=400)
+        try:
+            ended = await asyncio.to_thread(end_tela_process, pid, request.query.get("started") or None)
+        except (LookupError, PermissionError) as error:
+            return web.json_response({"status": str(error)}, status=409)
+        return web.json_response({"ended": True, "pid": pid, "name": ended["name"]})
     if _receiving_archive:
         return web.json_response({"status": "A Tela archive is being uploaded."}, status=409)
     if action in ("archive", "pick", "disconnect", "media_install", "media_archive"):
