@@ -46,3 +46,8 @@
 .tela-change-preview .tela-runtime-build-controls { justify-content: end; }
 .tela-update-options a { color: inherit; text-underline-offset: 3px; }
 .tela-update-options [data-role="driver"] { font-size: 12px; opacity: .8; }
+.tela-engine-notices { border-top: 1px solid var(--border-color, #45484e); padding-top: 6px; }
+.tela-engine-notices ul { margin: 4px 0 0; padding-left: 18px; }
+.tela-engine-notices li { margin: 2px 0; overflow-wrap: anywhere; font-size: 11px; }
+.tela-engine-notices li[data-level="error"] { color: #f09a9a; }
+.tela-engine-notices li[data-level="warning"] { color: #e7b56a; }

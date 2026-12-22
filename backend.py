@@ -325,8 +325,10 @@ def run_with_memory_retry(attempt, plan: MemoryPlan, *, enabled=True, model_mana
                            label, description, plan.describe())
             raise
         _keep_first_attempt_log(log_path)
-        logger.warning("[Mie-Tela] Tela ran out of %s rendering %s. Retrying once with %s; the first attempt used %s.",
-                       label, description, tighter.describe(), plan.describe())
+        message = (f"Tela ran out of {label} rendering {description}. Retrying once with {tighter.describe()}; "
+                   f"the first attempt used {plan.describe()}.")
+        record_engine_notice("warning", message, job=description, log_path=log_path, source="plugin")
+        logger.warning("[Mie-Tela] %s", message)
     try:
         return attempt(tighter)
     except RuntimeError as again:
@@ -467,6 +469,84 @@ def describe_resource_history(limit=3) -> str:
         return "Recent renders: no resource samples in this ComfyUI session."
     return "Recent renders: " + "; ".join(f"{item['description']} · {describe_resource_record(item)}"
                                            for item in reversed(records[-limit:]))
+
+
+# ---- Engine notices -----------------------------------------------------------------------------
+ENGINE_NOTICE_LIMIT = 50
+_engine_notices = deque(maxlen=ENGINE_NOTICE_LIMIT)
+_engine_notice_lock = Lock()
+
+
+def classify_engine_line(line: str):
+    """Level of a Tela stderr line worth keeping: error, warning, performance, or None for the rest.
+
+    Tela writes warnings as `tela: warning: <tag>: <text>` (v0.5.19 and v0.5.20 wrote the auto-windowing
+    notice as `tela: context windowing enabled (...)`), GPU monitoring trouble as `[tela:warn] ...`,
+    performance hints as `[tela:perf:warn] ...` and strict-mode failures as `[tela:perf:strict] ...`.
+    """
+    if "[tela:perf:strict]" in line:
+        return "error"
+    if line.startswith(("tela: warning:", "[tela:warn]", "tela: context windowing enabled")):
+        return "warning"
+    if line.startswith("[tela:perf:warn]"):
+        return "performance"
+    return None
+
+
+def record_engine_notice(level, text, *, job=None, log_path=None, source="tela"):
+    """Keep a notice for Check Runtime; warnings and errors are also pushed to the open ComfyUI page."""
+    now = time()
+    with _engine_notice_lock:
+        for entry in _engine_notices:
+            if entry["text"] == text and entry["level"] == level:
+                entry.update(at=now, count=entry["count"] + 1, job=job or entry["job"],
+                             log=str(log_path) if log_path else entry["log"])
+                break
+        else:
+            entry = {"level": level, "text": text, "job": job, "source": source,
+                     "log": str(log_path) if log_path else None, "at": now, "count": 1}
+            _engine_notices.append(entry)
+        snapshot = dict(entry)
+    if level != "performance":
+        _push_engine_notice(snapshot)
+    return snapshot
+
+
+def _push_engine_notice(entry):
+    try:
+        from server import PromptServer
+
+        server = PromptServer.instance
+    except (ImportError, AttributeError):
+        return
+    if server is None:
+        return
+    try:
+        server.send_sync("mie_tela_engine_notice",
+                         {key: entry[key] for key in ("level", "text", "job", "source", "count", "at")})
+    except Exception as error:  # noqa: BLE001 - a closed page must not fail the render
+        logger.debug("[Mie-Tela] Could not push an engine notice to the page: %s", error)
+
+
+def engine_notices():
+    with _engine_notice_lock:
+        return [dict(entry) for entry in _engine_notices]
+
+
+def describe_engine_notices(limit=5) -> str:
+    """One status line for Check Runtime: the latest notices of this ComfyUI session, newest first."""
+    notices = engine_notices()
+    if not notices:
+        return "Recent engine notices: none in this ComfyUI session."
+    parts = []
+    for item in reversed(notices[-limit:]):
+        text = f"[{item['level']}] {item['text']}"
+        if item["count"] > 1:
+            text += f" (x{item['count']})"
+        if item["job"]:
+            text += f" · {item['job']}"
+        parts.append(text)
+    return "Recent engine notices: " + "; ".join(parts)
 
 
 
@@ -1134,7 +1214,7 @@ def run_output_process(
                 _terminate_process_tree(process)
 
     sampler.finish(description, log_path)
-    _emit_tela_summary(log_path)
+    _emit_tela_summary(log_path, description)
     if process.returncode or not output.is_file() or not output.stat().st_size:
         with log_path.open("rb") as log:
             log.seek(max(0, log_path.stat().st_size - 8192))
@@ -1142,7 +1222,7 @@ def run_output_process(
         raise RuntimeError(f"Tela did not produce {description} (exit {process.returncode}). Log: {log_path}\n{tail}")
 
 
-def _emit_tela_summary(log_path: Path) -> None:
+def _emit_tela_summary(log_path: Path, description=None) -> None:
     mapped = evictions = None
     branch_lora = False
     warnings_seen = set()
@@ -1170,12 +1250,12 @@ def _emit_tela_summary(log_path: Path) -> None:
                     if match:
                         evictions = int(match[1])
                     branch_lora |= "OFF(branch_lora)" in line
-                if line.startswith(("tela: warning:", "[tela:perf:warn]", "tela: context windowing enabled")):
+                level = classify_engine_line(line)
+                if level is not None:
                     if line not in warnings_seen:
                         warnings_seen.add(line)
-                        logger.warning("[Mie-Tela] %s", line)
-                elif "[tela:perf:strict]" in line:
-                    logger.error("[Mie-Tela] %s", line)
+                        record_engine_notice(level, line, job=description, log_path=log_path)
+                        (logger.error if level == "error" else logger.warning)("[Mie-Tela] %s", line)
                 elif re.match(r"^[ .:+=#-]*attention\s+\S", line):
                     # The startup banner prefixes the attention row with ASCII art.
                     logger.info("[Mie-Tela] %s", line[line.index("attention"):])
@@ -1199,6 +1279,8 @@ def _emit_tela_summary(log_path: Path) -> None:
         mode, frames, windows = window_plan
         hint = ("The single pass did not fit the VRAM budget; raise VRAM Budget, shorten the clip or lower the size "
                 "to keep the requested plan." if mode == "auto" else "Tela rounds windows to its latent grid (17k+5 frames).")
-        logger.warning("[Mie-Tela] Context window plan differs from the request: %d-frame windows were requested, "
-                       "Tela planned %d windows of %d frames (%s). %s", requested_window, windows, frames, mode, hint)
+        message = (f"Context window plan differs from the request: {requested_window}-frame windows were requested, "
+                   f"Tela planned {windows} windows of {frames} frames ({mode}). {hint}")
+        record_engine_notice("warning", message, job=description, log_path=log_path, source="plugin")
+        logger.warning("[Mie-Tela] %s", message)
     logger.debug("[Mie-Tela] Process log retained at %s", log_path)

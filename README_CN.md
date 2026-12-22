@@ -22,10 +22,11 @@
 
 ## 更新历史
 
-### 未发布 · 内存不足重试与资源观测
+### 未发布 · 内存不足重试、资源观测与引擎提示
 
 - **Retry After Out Of Memory**（默认开启，**Tela Runtime Settings** 的高级选项）。Tela 报告显存或主机内存不足时，插件会再运行一次该任务：卸载全部 ComfyUI 模型、关闭实时预览。显存不足时 **VRAM Budget** 减 512 MiB（`auto` 预算改为卸载后的空闲显存减 512 MiB，不低于 2 GiB）；主机内存不足时改为关闭 **Preload Codecs**，因为 Tela 的 `--ram-budget` 是上限，Tela 自己的报错要求调高而不是调低。覆盖 H3 常驻进程、一次性原生进程和 `tela render` 命令行节点（Ideogram、Viggle、放大器、RefVSR、H3 Image、V1 渲染器）；Create RefMod 不变。控制台记录收紧后的方案，第一次尝试的日志保留为 `*.attempt1.log`，第二次失败的报错会注明已重试。预算收紧可能让 Tela 对片段分窗，需要输出与原方案完全一致时请关闭该开关。已保存的工作流加载后开关为开。尚未在 GPU 上实测（待实测）。
 - **资源观测。** Tela 进程运行期间，插件每半秒采样一次该 GPU 的空闲显存和主机空闲内存，按进度阶段（encode、sample、decode；命令行节点不报告阶段时记为 `render`）保留最低值。任务结束后控制台打印 `Resource minima for …`，列出最紧张的阶段，日志里有 Tela 自己的 `peak_vram` 时一并给出；**Tela Check Runtime** 新增 `Recent renders` 一行，列出本次 ComfyUI 会话最近三次渲染，JSON 结果保留最近十次。采样来自 ComfyUI 进程（`torch.cuda.mem_get_info`、`psutil`），因此包含 ComfyUI 自己的模型；渲染本身不受影响。当 Tela 的分窗计划与请求不符时控制台也会提醒，例如 **Force Single Pass** 的片段因超出 **VRAM Budget** 被 Tela 自动分窗，或手动窗口帧数被取整到 Tela 的潜变量网格（17k+5 帧）。节点无改动。GPU 行为待实测。
+- **Tela 的警告显示到页面。** Tela 以警告形式写出的日志行（`tela: warning: …`，含自动分窗；v0.5.19 与 v0.5.20 为 `tela: context windowing enabled`）、`[tela:warn] GPU monitoring` 提示和 `[tela:perf:strict]` 错误，现在会在任务运行时以 toast 显示在 ComfyUI 页面上，控制台仍保留完整日志；`[tela:perf:warn]` 性能提示只收集不弹出。插件自己的渲染警告（内存不足重试、分窗计划与请求不符）走同一通道。**Tela Check Runtime** 在 `Recent engine notices` 一行和面板中列出本次 ComfyUI 会话的提示（重复行只计一次，最多保留 50 条）。节点无改动。GPU 行为待实测。
 
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
@@ -576,6 +577,8 @@ ComfyUI 加载文本编码器、放大模型或 VAE 时可能需要回收显存�
 **Check Runtime** 还会输出 `Resident workers` 一行，统计本次 ComfyUI 会话中每个常驻进程 park 的次数、关闭的次数和原因，以及最近一次让位事件及其耗时。park 调用 Tela 的 `tela_free_vram`：引擎释放显存，但进程保留，下次采样时重新加载。ComfyUI 的显存申请只要空闲显存不够，无论申请多小都会让常驻进程 park，与 0.24.8 相同。
 
 其后的 `Recent renders` 一行列出本次会话最近三次 Tela 任务，以及每次任务期间观察到的最低空闲显存和主机内存，并注明发生在哪个进度阶段。可据此选择 **VRAM Budget**：若 sample 阶段的空闲显存接近零而 Tela 并未超出预算，说明其余显存被 ComfyUI 模型或其他进程占用；若最低值出现在 decode 阶段，则与 VAE 和 **VAE Tileshare** 有关。数值是 ComfyUI 进程看到的 GPU 空闲显存，每半秒采样一次，两次采样之间的短暂峰值不会被记录（待实测）。
+
+其后的 `Recent engine notices` 列出本次会话渲染期间 Tela 或插件最近五条提示（重复行只计一次，最多保留 50 条）：自动分窗、GPU 监控不可用、严格模式错误、显存不足重试等。这些提示在发生时也会以 ComfyUI 页面的 toast 显示；面板会保留它们，页面关闭期间完成的渲染仍可查看。
 
 V2 在 **Tela Runtime Settings** 里设置 **Model Residency**，将 **Options** 输出同时接给一采、二采。V1 在采样节点的高级选项内设置。选项随工作流保存。较旧的 Tela 或不兼容的 ComfyUI 显存管理沿用每次采样独立启动进程的方式。
 

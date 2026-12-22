@@ -33,6 +33,10 @@ function mountStatus(node) {
                     <a data-role="mediaLink" target="_blank" rel="noopener noreferrer">original archive</a>.</p>
             </div>
         </div>
+        <div data-role="notices" class="tela-engine-notices" hidden>
+            <p data-role="noticesTitle"></p>
+            <ul data-role="noticesList"></ul>
+        </div>
         <div data-role="preview" class="tela-change-preview" hidden>
             <p><b>Current version</b><span data-role="current"></span></p>
             <p><b>Target version</b><span data-role="target"></span></p>
@@ -100,6 +104,7 @@ function mountStatus(node) {
         hideOnZoom: false,
         getMinHeight: () => {
             if (!panel.transfer.hidden) return 112 + panel.transfer.offsetHeight;
+            if (!panel.notices.hidden) return 135 + panel.notices.offsetHeight + (panel.media.hidden ? 0 : panel.media.offsetHeight);
             if (!panel.media.hidden) return 135 + panel.media.offsetHeight;
             if (!panel.preview.hidden) return Math.max(215, panel.preview.offsetHeight + 55);
             return panel.builds.hidden ? 125 : Math.max(215, panel.builds.offsetHeight + 55);
@@ -120,6 +125,7 @@ function setState(node, state, title, details = "") {
     panel.phase.textContent = state === "error" ? details : "";
     panel.summary.hidden = true;
     panel.media.hidden = true;
+    panel.notices.hidden = true;
     panel.details.textContent = details;
     panel.diagnostic.hidden = !details || state === "error";
     panel.diagnostic.open = false;
@@ -163,6 +169,17 @@ function showResult(node, result) {
             panel.mediaLink.href = media.package.url;
             panel.mediaLink.title = media.package.name;
         }
+    }
+    const notices = result.engine_notices ?? [];
+    if (notices.length) {
+        panel.notices.hidden = false;
+        panel.noticesTitle.textContent = `Recent Tela notices (${notices.length} this session)`;
+        panel.noticesList.replaceChildren(...notices.slice(-5).reverse().map(item => {
+            const entry = document.createElement("li");
+            entry.dataset.level = item.level;
+            entry.textContent = (item.count > 1 ? `×${item.count} ` : "") + item.text + (item.job ? ` · ${item.job}` : "");
+            return entry;
+        }));
     }
     if (node.telaRollbackButton) {
         node.telaRollbackButton.disabled = Boolean(result.external);

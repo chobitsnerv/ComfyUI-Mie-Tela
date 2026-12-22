@@ -366,7 +366,7 @@ class ResidentWorker:
             raise
         finally:
             sampler.finish(description, log_path)
-            _emit_tela_summary(log_path)
+            _emit_tela_summary(log_path, description)
             if release:
                 with self.state_lock:
                     self.pending_stop = True
