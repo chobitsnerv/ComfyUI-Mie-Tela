@@ -294,8 +294,9 @@ class FamilyTests(unittest.TestCase):
     def test_cli_render_nodes_forward_the_vram_handoff(self):
         refvsr = load_plugin_module("refvsr_node")
         budget = {"vram_budget": "Custom", "amount": 7230, "unit": "MB"}
-        chained = dict(vram_budget="7230mb", keep_comfy_models=True)
-        bare = dict(vram_budget="auto", keep_comfy_models=False)
+        # Retry After Out Of Memory is on for chained settings at their default and for bare options alike.
+        chained = dict(vram_budget="7230mb", keep_comfy_models=True, retry_on_oom=True)
+        bare = dict(vram_budget="auto", keep_comfy_models=False, retry_on_oom=True)
         ideogram_options = v2.TelaIdeogramOptions.execute(checkpoint="c", text_encoder="te", vae="v", snapback="off").args[0]
         viggle_options = v2.TelaViggleOptions.execute(checkpoint="c", text_encoder="te", video_vae="v", audio_vae="a",
                                                       task_type="swap", pins="", knots="").args[0]

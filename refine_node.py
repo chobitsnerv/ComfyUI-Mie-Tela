@@ -14,8 +14,8 @@ from comfy_api.latest import io
 from safetensors.torch import load_file, save_file
 
 from .backend import (
-    LoRA, allocate_comfy_task_directory, find_executable, find_h3_library, manual_runtime_identity, prepare_vram_for_subprocess, run_output_process,
-    spectral_wire_options, tela_subprocess_env,
+    LoRA, MemoryPlan, allocate_comfy_task_directory, find_executable, find_h3_library, manual_runtime_identity,
+    prepare_vram_for_subprocess, run_output_process, run_with_memory_retry, spectral_wire_options, tela_subprocess_env,
 )
 from .install import runtime_features
 from .latent_worker import UPGRADE_TELA_HINT
@@ -100,7 +100,8 @@ def audio_continuation_path():
 
 def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, seed, vram_budget,
                   video_shift=VIDEO_SHIFT, *, spark=None, audio_shift=AUDIO_SHIFT, residency_policy=AUTOMATIC,
-                  video_mask=None, audio_history_steps=0, drift_steps=0, host_options=None, keep_comfy_models=False):
+                  video_mask=None, audio_history_steps=0, drift_steps=0, host_options=None, keep_comfy_models=False,
+                  retry_on_oom=True):
     if drift_steps and (sampler != "euler" or video_mask is None or audio_history_steps):
         raise ValueError("Dynamic history requires masked Euler replay with fixed audio.")
     request = build_request(video, audio, positive, sigmas, seed, sampler, video_shift, audio_shift=audio_shift,
@@ -109,7 +110,7 @@ def refine_latent(video, audio, positive, checkpoint, loras, sampler, sigmas, se
     def run(data):
         return _replay_request(data, video, audio, checkpoint, loras, sampler, vram_budget,
                                spark, residency_policy, audio_history_steps, host_options=host_options,
-                               keep_comfy_models=keep_comfy_models)
+                               keep_comfy_models=keep_comfy_models, retry_on_oom=retry_on_oom)
 
     return _dynamic_euler(request, drift_steps, run) if drift_steps else run(request)
 
@@ -141,7 +142,8 @@ def _dynamic_euler(request, history, run):
 
 
 def _replay_request(request, video, audio, checkpoint, loras, sampler, vram_budget,
-                    spark, residency_policy, audio_history_steps, *, host_options=None, keep_comfy_models=False):
+                    spark, residency_policy, audio_history_steps, *, host_options=None, keep_comfy_models=False,
+                    retry_on_oom=True):
     executable = find_executable()
     try:
         library = find_h3_library(executable)
@@ -179,28 +181,38 @@ def _replay_request(request, video, audio, checkpoint, loras, sampler, vram_budg
 
     try:
         save_file(request, request_path)
-        if native_replay:
-            if audio_history_steps:
-                # The getter needs audio enabled. Decode the returned latent in ComfyUI.
-                options.append(("decode", "off"))
-            config.write_text(json.dumps({
-                "library": str(library), "request": request_path.name,
-                "return_audio_steps": audio.shape[-1] if audio_history_steps else 0,
-                "latent_shape": list(video.shape[1:]), "options": [f"{key}={value}" for key, value in options],
-            }), encoding="utf-8")
-            worker = Path(__file__).with_name("latent_worker.py")
-            command = [sys.executable, str(worker), str(config), str(output)]
-        else:
-            command = [str(executable), "render", "--request", request_path.name, "-o", output.name]
-            for key, value in options:
-                command.extend((f"--{key}", value))
+        if native_replay and audio_history_steps:
+            # The getter needs audio enabled. Decode the returned latent in ComfyUI.
+            options.append(("decode", "off"))
         description = "a refined H3 latent"
-        handoff = dict(vram_budget=vram_budget, keep_comfy_models=keep_comfy_models)
-        if not native_replay or not try_resident_task(executable, library, config, output, model_management,
-                                                       description, residency_policy=residency_policy, **handoff):
-            prepare_vram_for_subprocess(model_management, **handoff)
-            run_output_process(command, output, model_management.throw_exception_if_processing_interrupted,
-                               description, env=tela_subprocess_env(executable), cwd=work)
+        worker = Path(__file__).with_name("latent_worker.py")
+
+        def attempt(plan):
+            planned = [(key, plan.vram_budget if key == "vram-budget" else value) for key, value in options]
+            if native_replay:
+                config.write_text(json.dumps({
+                    "library": str(library), "request": request_path.name,
+                    "return_audio_steps": audio.shape[-1] if audio_history_steps else 0,
+                    "latent_shape": list(video.shape[1:]), "options": [f"{key}={value}" for key, value in planned],
+                }), encoding="utf-8")
+                command = [sys.executable, str(worker), str(config), str(output)]
+            else:
+                command = [str(executable), "render", "--request", request_path.name, "-o", output.name]
+                for key, value in planned:
+                    command.extend((f"--{key}", value))
+            handoff = dict(vram_budget=plan.vram_budget, keep_comfy_models=plan.keep_comfy_models)
+            if not native_replay or not try_resident_task(executable, library, config, output, model_management,
+                                                           description, residency_policy=residency_policy, **handoff):
+                prepare_vram_for_subprocess(model_management, **handoff)
+                run_output_process(command, output, model_management.throw_exception_if_processing_interrupted,
+                                   description, env=tela_subprocess_env(executable), cwd=work)
+
+        # Replay already runs without previews or codec preloading: a host-RAM retry can only drop
+        # Keep ComfyUI Models, a VRAM retry tightens the budget.
+        run_with_memory_retry(attempt, MemoryPlan(vram_budget=vram_budget or "auto", preload_codecs="off",
+                                                  keep_comfy_models=keep_comfy_models),
+                              enabled=retry_on_oom, model_management=model_management,
+                              log_path=output.with_suffix(".log"), description=description)
         tensors = load_file(output)
         refined = tensors.pop("video").unsqueeze(0)
         if refined.shape != video.shape:

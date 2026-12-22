@@ -155,7 +155,10 @@ class SamplerNodeTest(unittest.TestCase):
         self.assertEqual([i["id"] for i in inputs], [
             "vram_budget", "attention_mode", "vae_tileshare", "residency_policy",
             "preload_codecs", "ram_budget", "gpu_limit", "refiner_residency", "strict_fastpath", "keep_comfy_models",
-            "options"])
+            "retry_on_oom", "options"])
+        # Retry After Out Of Memory follows Keep ComfyUI Models with its own ID; on by default.
+        self.assertIs(inputs[10]["default"], True)
+        self.assertTrue(inputs[10]["optional"] and inputs[10]["advanced"] and inputs[10]["socketless"])
         self.assertEqual(inputs[8]["default"], "default")
         self.assertTrue(inputs[8]["optional"] and inputs[8]["advanced"] and inputs[8]["socketless"])
         # Keep ComfyUI Models is a Boolean like INT8 TileShare, appended with its own ID and off by default.

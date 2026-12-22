@@ -22,6 +22,10 @@
 
 ## 更新历史
 
+### 未发布 · 显存或主机内存不足时自动重试一次
+
+- **Retry After Out Of Memory**（默认开启，**Tela Runtime Settings** 的高级选项）。Tela 报告显存或主机内存不足时，插件会再运行一次该任务：卸载全部 ComfyUI 模型、关闭实时预览。显存不足时 **VRAM Budget** 减 512 MiB（`auto` 预算改为卸载后的空闲显存减 512 MiB，不低于 2 GiB）；主机内存不足时改为关闭 **Preload Codecs**，因为 Tela 的 `--ram-budget` 是上限，Tela 自己的报错要求调高而不是调低。覆盖 H3 常驻进程、一次性原生进程和 `tela render` 命令行节点（Ideogram、Viggle、放大器、RefVSR、H3 Image、V1 渲染器）；Create RefMod 不变。控制台记录收紧后的方案，第一次尝试的日志保留为 `*.attempt1.log`，第二次失败的报错会注明已重试。预算收紧可能让 Tela 对片段分窗，需要输出与原方案完全一致时请关闭该开关。已保存的工作流加载后开关为开。尚未在 GPU 上实测（待实测）。
+
 ### 0.25.0 更新 · Tela v0.5.26 适配
 
 - **Windows 和 Linux 新安装默认使用 [Tela v0.5.26](https://github.com/sfumato-ai/tela/releases/tag/v0.5.26)**（cu128，也可选 cu134）。已安装的托管运行时保持不变，可在 **Tela Check Runtime → Update Tela** 升级。上游的 cu128 包同时提供无后缀和 `-cu128` 后缀两种文件名，插件离线安装现在两种都能识别。
@@ -552,6 +556,7 @@ Windows cu134 另测了 FL2VA 的 **TAEH3 Native** 单帧与四帧动画预览�
 - **视频采样**的 Live Preview 默认关闭。使用 Tela ABI 4 或 5 从 `empty latent` 开始采样时，打开它可显示**刷新间隔**（默认 1 秒）、**预览长边**（256 px）、**预览帧数**（1）和**预览解码器**。帧数大于 1 时会播放无声动画，并显示**播放帧率**（12 fps）。每次更新预览当前采样窗口。
 - **Latent2RGB** 是默认预览解码器。把 `taeh3.safetensors` 放进 `models/vae_approx`，再从 **Preview Decoder** 选择它，即可在 CPU 上用 Tiny VAE 解码一小段预览。Tiny VAE 不可用时回退到 Latent2RGB。
 - **VRAM Budget** 默认是 `auto`，也可选 `24gb` 和 `32gb`。V2 选择 `Custom` 后分别设置数值和单位，例如 `7230` 和 `MB`。V1 仍可填写 **Custom VRAM Budget**。Windows 上有工作流通过了 `3gb` 和 `4gb` 实测。低显存预算可能增加主机内存用量，本次 Linux RTX 3060 实例有 24 GiB 主机内存，`3gb` 测试时因主机内存不足中止。ComfyUI 的条件编码和 VAE 解码另有显存开销。
+- **Retry After Out Of Memory** 在 **Tela Runtime Settings** 的高级选项中默认开启。Tela 以 `out of memory` 停止时，任务会卸载全部 ComfyUI 模型、关闭预览并把预算收紧 512 MiB（`auto` 预算改为空闲显存减 512 MiB）后再跑一次；主机内存不足的情况见[主机内存与性能提示](#主机内存与性能提示)。控制台会显示 `Retrying once with vram-budget=…`。尚未在 GPU 上实测。
 
 **安装要求**。Windows x64 或 Linux x86_64，需要支持 CUDA 的 NVIDIA 显卡和兼容驱动。 [Sfumato Tela 项目](https://github.com/sfumato-ai/tela)
 
@@ -582,6 +587,7 @@ ComfyUI 的「卸载所有模型和缓存」也会释放 Tela，当前工作流�
 | **Preload Codecs** | 一采和原生放大时，`default` 沿用 Tela 配置（含 `TELA_PRELOAD_CODECS`），`on` 请求 Tela 将自己的文本编码器和 VAE 留在系统内存，`off` 关闭预加载。这个开关不控制 ComfyUI 单独加载的编码器和 VAE。 |
 | **RAM Budget** | `auto` 沿用 Tela 配置（含 `TELA_RAM_BUDGET`）。也可选 `Custom` 并设置 48 GB 或 49152 MB，为 Tela 提供系统内存预算。显存仍由 **VRAM Budget** 控制。请为 ComfyUI 和系统留出内存。 |
 | **Keep ComfyUI Models** | 高级选项。关闭时沿用原行为，Tela 启动前卸载全部 ComfyUI 模型。开启并设置显式 **VRAM Budget** 时，只释放该预算加 2 GiB 余量，让 ComfyUI 的 VAE 和编码器尽量留在显存中。ComfyUI 先卸载自己的模型，仍然不足时空闲的 H3 常驻进程才会 park。已 park 的常驻进程仍保留进程和转存到主机内存的权重，主机内存需同时容纳它和命令行进程；主机内存紧张时请选择 Release After Run。预算为 `auto` 时不生效。 |
+| **Retry After Out Of Memory** | 高级选项，默认开启。Tela 报 `needs … GiB host RAM` 或主机分配失败后，任务以 **Preload Codecs** 关闭、预览关闭、全部 ComfyUI 模型卸载的方式再跑一次；**RAM Budget** 保持不变，因为 Tela 把它当作上限。显存不足时则把 VRAM Budget 减 512 MiB。第二次失败的报错会列出两次方案。关闭则直接报错。 |
 
 **独立二采（`input latent`）和续接中的采样回放（Replay）** 由 ComfyUI 负责文本编码等操作。Tela 的 **RAM Budget** 只对 Tela 自身生效，**Preload Codecs** 也无法让 ComfyUI 加载的文本编码器和 VAE 常驻内存。
 

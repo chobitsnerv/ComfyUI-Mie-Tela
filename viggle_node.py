@@ -6,7 +6,8 @@ from comfy_api.latest import io
 
 from .backend import allocate_comfy_task_directory, temporary_inputs
 from .cli_media import (
-    keep_comfy_models, pictures_input, run_cli, runtime_args, video_output, video_source, weight_input, weight_path,
+    keep_comfy_models, pictures_input, retry_on_oom, run_cli, runtime_args, video_output, video_source, weight_input,
+    weight_path,
     write_pictures, write_prompt,
 )
 from .nodes import TelaRuntimeNode
@@ -118,5 +119,6 @@ class TelaViggleRemake(TelaRuntimeNode):
             )
             args.extend(runtime_args(runtime_options, h3=True, work=work, frames=frames))
             output = run_cli(task, args, "remake.mp4", vram_budget=vram_budget,
-                             keep_comfy_models=keep_comfy_models(runtime_options))
+                             keep_comfy_models=keep_comfy_models(runtime_options),
+                             retry_on_oom=retry_on_oom(runtime_options))
         return video_output(output)

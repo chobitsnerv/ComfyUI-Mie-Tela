@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from base64 import b64decode
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -171,6 +171,212 @@ def prepare_vram_for_subprocess(model_management, *, device=None, vram_budget=No
         model_management.free_memory(1e30, device)
     gc.collect()
     model_management.soft_empty_cache()
+
+
+# ---- Out-of-memory retry ------------------------------------------------------------------------
+MEMORY_RETRY_STEP = 512 * 2**20
+MEMORY_RETRY_FLOOR = 2 * 2**30
+LOG_TAIL_BYTES = 24 * 1024
+# Tela's VRAM report (native/src/core/check.cpp format_oom) and the CUDA names of the same condition.
+_VRAM_EXHAUSTED = re.compile(r"\bout of memory\b|CUDA_ERROR_OUT_OF_MEMORY|cudaErrorMemoryAllocation", re.IGNORECASE)
+# Tela's host checks (native/src/core/os/mem.cpp require_host_ram, VirtualAlloc and mmap failures) and the
+# allocation errors of the C++ and Python runtimes.
+_RAM_EXHAUSTED = re.compile(r"GiB host RAM, but only|\b(?:VirtualAlloc|mmap) of \d+ bytes failed|\bbad allocation\b"
+                            r"|\bbad_alloc\b|\bMemoryError\b|Cannot allocate memory|\[Errno 12\]")
+# A tighter plan does not help these: broken pipes, encoder failures, and budgets Tela already found too small.
+_NO_MEMORY_RETRY = re.compile(r"Broken pipe|usable VRAM budget|exceeds budget", re.IGNORECASE)
+# Nor these, wherever they appear in the log: the disk, not the memory, ran out.
+_DISK_TROUBLE = re.compile(r"No space left|disk full|insufficient free space|SpillSession", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class MemoryPlan:
+    """The memory choices of one Tela attempt. A retry after running out of memory gets a tighter plan."""
+    vram_budget: str = "auto"
+    preload_codecs: str = "default"
+    live_preview: bool = False
+    keep_comfy_models: bool = False
+
+    @classmethod
+    def from_settings(cls, settings, vram_budget=None):
+        """The plan a settings chain (Tela Runtime Settings and friends) expresses for a job."""
+        settings = settings or {}
+        return cls(vram_budget=str(vram_budget or settings.get("vram_budget") or "auto"),
+                   preload_codecs=str(settings.get("preload_codecs") or "default"),
+                   live_preview=bool(settings.get("live_preview")),
+                   keep_comfy_models=settings.get("keep_comfy_models") is True)
+
+    def settings_for(self, settings):
+        """A copy of settings carrying this plan; keys the chain never set stay absent unless the plan turns them on."""
+        planned = dict(settings or {})
+        for key, value, default in (("live_preview", self.live_preview, False),
+                                    ("preload_codecs", self.preload_codecs, "default"),
+                                    ("keep_comfy_models", self.keep_comfy_models, False)):
+            if key in planned or value != default:
+                planned[key] = value
+        return planned
+
+    def describe(self) -> str:
+        return (f"vram-budget={self.vram_budget or 'auto'}, preload-codecs={self.preload_codecs}, "
+                f"preview={'on' if self.live_preview else 'off'}, "
+                f"keep-comfy-models={'on' if self.keep_comfy_models else 'off'}")
+
+
+def memory_budget_text(byte_count) -> str:
+    """A budget Tela's parser accepts (see vram_budget_bytes), in whole mebibytes."""
+    return f"{max(1, int(byte_count) // 2**20)}mb"
+
+
+def read_log_tail(log_path, limit: int = LOG_TAIL_BYTES) -> str:
+    """The last bytes of a process log, or an empty string when there is none."""
+    if not log_path:
+        return ""
+    try:
+        path = Path(log_path)
+        with path.open("rb") as log:
+            log.seek(max(0, path.stat().st_size - limit))
+            return log.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def diagnose_memory_failure(message, log_tail="") -> str | None:
+    """"vram" or "ram" when Tela or its worker ran out of that memory, else None.
+
+    The exception text comes first; the end of the process log completes a worker failure whose
+    message is just the engine's error. When both kinds appear, the later report wins.
+    """
+    message = message or ""
+    log_tail = log_tail or ""
+    if _NO_MEMORY_RETRY.search(message) or _DISK_TROUBLE.search(message) or _DISK_TROUBLE.search(log_tail):
+        return None
+    text = f"{message}\n{log_tail}"
+    found = None
+    for kind, pattern in (("vram", _VRAM_EXHAUSTED), ("ram", _RAM_EXHAUSTED)):
+        for match in pattern.finditer(text):
+            if found is None or match.start() > found[1]:
+                found = (kind, match.start())
+    return found[0] if found else None
+
+
+def tighten_memory_plan(plan: MemoryPlan, kind: str, free_vram=None) -> MemoryPlan | None:
+    """The plan for one retry after running out of `kind`, or None when nothing tighter is left to try.
+
+    VRAM: an explicit budget loses MEMORY_RETRY_STEP; an auto budget becomes explicit from the VRAM
+    left free once ComfyUI unloaded everything, less the same step; nothing below MEMORY_RETRY_FLOOR.
+    Host RAM: Tela's --ram-budget caps Tela's own use (its error asks to raise it), so the retry only
+    stops codec preloading. Both kinds drop live previews and the Keep ComfyUI Models switch.
+    """
+    tighter = replace(plan, live_preview=False, keep_comfy_models=False)
+    if kind == "vram":
+        base = vram_budget_bytes(plan.vram_budget)
+        if base is None:
+            base = free_vram
+        if base is not None:
+            budget = int(base) - MEMORY_RETRY_STEP
+            if budget < MEMORY_RETRY_FLOOR:
+                return None
+            tighter = replace(tighter, vram_budget=memory_budget_text(budget))
+    elif kind == "ram":
+        tighter = replace(tighter, preload_codecs="off")
+    else:
+        return None
+    return None if tighter == plan else tighter
+
+
+def free_vram_bytes(model_management, device=None) -> int | None:
+    """ComfyUI's view of the free VRAM on device, or None when it cannot tell."""
+    try:
+        target = device if device is not None else model_management.get_torch_device()
+        free = model_management.get_free_memory(target)
+        if isinstance(free, (tuple, list)):
+            free = free[0] if free else None
+        return int(free) if free and free > 0 else None
+    except Exception:  # noqa: BLE001 - a diagnostic helper must never fail the render
+        return None
+
+
+def run_with_memory_retry(attempt, plan: MemoryPlan, *, enabled=True, model_management=None, device=None,
+                          log_path=None, description="the Tela job"):
+    """Run attempt(plan); after an out-of-memory failure run it once more with a tighter plan.
+
+    attempt applies the plan to its own command or job file and raises RuntimeError on failure.
+    log_path is the process log the attempts write: its tail completes a terse worker message, and
+    the first attempt's log is kept beside it as *.attempt1.log.
+    """
+    try:
+        return attempt(plan)
+    except RuntimeError as error:
+        if not enabled:
+            raise
+        kind = diagnose_memory_failure(str(error), read_log_tail(log_path))
+        if kind is None:
+            raise
+        label = "VRAM" if kind == "vram" else "host RAM"
+        free = None
+        if kind == "vram" and model_management is not None:
+            # The retry runs without ComfyUI models in any case; measure what that leaves free.
+            prepare_vram_for_subprocess(model_management, device=device)
+            free = free_vram_bytes(model_management, device)
+        tighter = tighten_memory_plan(plan, kind, free)
+        if tighter is None:
+            logger.warning("[Mie-Tela] Tela ran out of %s rendering %s and nothing tighter is left to try (%s).",
+                           label, description, plan.describe())
+            raise
+        _keep_first_attempt_log(log_path)
+        logger.warning("[Mie-Tela] Tela ran out of %s rendering %s. Retrying once with %s; the first attempt used %s.",
+                       label, description, tighter.describe(), plan.describe())
+    try:
+        return attempt(tighter)
+    except RuntimeError as again:
+        raise RuntimeError(
+            f"Mie-Tela retried once after Tela ran out of {label} ({plan.describe()} -> {tighter.describe()}). "
+            "Lower the VRAM Budget, shorten the clip or reduce its size; Retry After Out Of Memory in "
+            f"Tela Runtime Settings turns this retry off.\n{again}") from again
+
+
+def _keep_first_attempt_log(log_path) -> None:
+    if not log_path:
+        return
+    try:
+        path = Path(log_path)
+        if path.is_file():
+            path.replace(path.with_name(f"{path.stem}.attempt1{path.suffix}"))
+    except OSError:
+        pass
+
+
+def memory_plan_from_command(command, *, keep_comfy_models=False) -> MemoryPlan:
+    """The plan a `tela render` command already expresses."""
+    def option(flag, default):
+        if flag in command and command.index(flag) + 1 < len(command):
+            return str(command[command.index(flag) + 1])
+        return default
+
+    preview = option("--preview", "off").lower()
+    return MemoryPlan(vram_budget=option("--vram-budget", "auto") or "auto",
+                      preload_codecs=option("--preload-codecs", "default") or "default",
+                      live_preview=preview not in ("off", "none", "0"), keep_comfy_models=keep_comfy_models)
+
+
+def apply_memory_plan(command, plan: MemoryPlan):
+    """A copy of a `tela render` command with the plan's budget, codec preloading and preview switch."""
+    command = list(command)
+
+    def set_option(flag, value):
+        if flag in command and command.index(flag) + 1 < len(command):
+            command[command.index(flag) + 1] = value
+        else:
+            at = command.index("-o") if "-o" in command else len(command)
+            command[at:at] = [flag, value]
+
+    if plan.vram_budget and plan.vram_budget != "auto":
+        set_option("--vram-budget", plan.vram_budget)
+    if plan.preload_codecs != "default":
+        set_option("--preload-codecs", plan.preload_codecs)
+    if not plan.live_preview and "--preview" in command:
+        set_option("--preview", "off")
+    return command
 
 
 def make_comfy_progress_callback(ignore_preview_limit=False):

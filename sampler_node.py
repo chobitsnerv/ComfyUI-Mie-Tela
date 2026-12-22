@@ -472,7 +472,7 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
               vae_cache=None, preload_codecs="default", ram_budget="auto", gpu_limit="", refiner_residency="auto",
               cfg=1.0, negative_prompt="", guidance="linear", slg="off", spectral=None, refmod_entries=(),
               step_cache=None, video_codec=None, video_preset=None, strict_fastpath="default",
-              include_guide_audio=None, plato_key=None, keep_comfy_models=False):
+              include_guide_audio=None, plato_key=None, keep_comfy_models=False, retry_on_oom=True):
     if video_codec is not None or video_preset is not None:
         raise ValueError("Tela Video Encoding Options needs a video file renderer. H3 samplers return frames. "
                          "Choose the encoder on your Save Video node.")
@@ -644,6 +644,7 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
             host_options=host_options, cfg=cfg, negative_prompt=negative_prompt,
             pins=pins, refmods=refmods, residency_policy=residency_policy, native_upscale=native_upscale,
             return_audio_latent=return_images, keep_comfy_models=bool(keep_comfy_models),
+            retry_on_oom=bool(retry_on_oom),
         )
         generated_audio = latent.pop("generated_audio", None)
         return sampler_outputs(latent, audio, video_vae, return_images=return_images, images=images,
@@ -687,7 +688,7 @@ def sample_h3(samples, start_from, model_type, checkpoint, prompt, sampler, step
     refined = refine_latent(video, audio_latent, positive, checkpoint, loras, sampler, schedule, seed, vram_budget,
                             video_shift, spark=spark, audio_shift=audio_shift, residency_policy=residency_policy,
                             host_options=host_options, keep_comfy_models=bool(keep_comfy_models),
-                            video_mask=video_mask, audio_history_steps=audio_history_steps, drift_steps=drift_steps)
+                            retry_on_oom=bool(retry_on_oom), video_mask=video_mask, audio_history_steps=audio_history_steps, drift_steps=drift_steps)
     del clip
     if audio_history_steps:
         audio_latent = refined.pop("generated_audio")

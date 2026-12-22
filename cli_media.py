@@ -1,5 +1,6 @@
 """Local CLI media transport for non-latent nodes."""
 
+from dataclasses import replace
 from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
@@ -9,7 +10,8 @@ import folder_paths
 from comfy import model_management
 from comfy_api.latest import io
 
-from .backend import (check_cfg_negative_prompt, executable_features, find_executable, prepare_vram_for_subprocess,
+from .backend import (apply_memory_plan, check_cfg_negative_prompt, executable_features, find_executable,
+                      memory_plan_from_command, prepare_vram_for_subprocess, run_with_memory_retry,
                       run_output_process, spectral_wire_options, tela_subprocess_env)
 from .nodes import ordered_reference_pictures, save_reference
 from .sampler_node import ATTENTION_MODES, host_memory_options, parse_gpu_limit
@@ -122,11 +124,17 @@ def keep_comfy_models(settings):
     return bool(settings) and settings.get("keep_comfy_models") is True
 
 
-def run_cli(task, build, name, *, vram_budget=None, keep_comfy_models=False):
+def retry_on_oom(settings):
+    """The Retry After Out Of Memory switch, on for old chains and disconnected options."""
+    return not settings or settings.get("retry_on_oom") is not False
+
+
+def run_cli(task, build, name, *, vram_budget=None, keep_comfy_models=False, retry_on_oom=True):
     """Keep the diagnostic log. Only successful video outputs outlive their caller.
 
     vram_budget is the job's own --vram-budget text; with keep_comfy_models it bounds how much
-    VRAM ComfyUI has to free. Callers without a budget keep the full unload.
+    VRAM ComfyUI has to free. Callers without a budget keep the full unload. With retry_on_oom a
+    render that ran out of VRAM or host RAM runs once more with a tighter plan.
     """
     executable = find_executable()
     output = task / name
@@ -134,14 +142,25 @@ def run_cli(task, build, name, *, vram_budget=None, keep_comfy_models=False):
     if "--spectral" in build:
         i = command.index("--spectral") + 1
         command[i] = spectral_wire_options({"spectral": command[i]}, executable)["spectral"]
-    prepare_vram_for_subprocess(model_management, vram_budget=vram_budget, keep_comfy_models=keep_comfy_models)
-    try:
-        run_output_process(command, output, model_management.throw_exception_if_processing_interrupted,
-                           name, cwd=task, env=tela_subprocess_env(executable))
-    except BaseException:
-        output.unlink(missing_ok=True)
-        raise
-    return output
+    plan = memory_plan_from_command(command, keep_comfy_models=keep_comfy_models)
+    if vram_budget and vram_budget != plan.vram_budget:
+        plan = replace(plan, vram_budget=vram_budget)
+
+    def attempt(plan):
+        # Callers without a budget keep handing over None, so their full unload is unchanged.
+        budget = plan.vram_budget if plan.vram_budget != "auto" else vram_budget
+        prepare_vram_for_subprocess(model_management, vram_budget=budget, keep_comfy_models=plan.keep_comfy_models)
+        try:
+            run_output_process(apply_memory_plan(command, plan), output,
+                               model_management.throw_exception_if_processing_interrupted,
+                               name, cwd=task, env=tela_subprocess_env(executable))
+        except BaseException:
+            output.unlink(missing_ok=True)
+            raise
+        return output
+
+    return run_with_memory_retry(attempt, plan, enabled=retry_on_oom, model_management=model_management,
+                                 log_path=output.with_suffix(".log"), description=name)
 
 
 def _components_to_file(components, path):

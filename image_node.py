@@ -21,10 +21,10 @@ from comfy_api.latest import io
 import folder_paths
 
 from .backend import (
-    MAX_REFERENCE_IMAGES,
+    MAX_REFERENCE_IMAGES, MemoryPlan,
     allocate_comfy_task_directory, find_executable, find_h3_library, make_comfy_progress_callback,
     prepare_vram_for_subprocess, runtime_root, spectral_wire_options,
-    run_output_process, tela_subprocess_env, temporary_inputs,
+    run_output_process, run_with_memory_retry, tela_subprocess_env, temporary_inputs,
 )
 from .lora_modes import lora_arguments
 from .nodes import TelaLoRAStack, TelaRuntimeNode, ordered_reference_pictures, save_reference
@@ -261,7 +261,7 @@ class TelaImage(TelaRuntimeNode):
         task = allocate_comfy_task_directory("mie-tela-image-")
         output = task / "tela.png"
         with temporary_inputs("inputs-", parent=task) as work:
-            from .cli_media import runtime_args
+            from .cli_media import retry_on_oom, runtime_args
             pictures = [save_reference(image, work / f"ref-{index}.png")
                         for index, image in enumerate(references, start=1)]
             settings = spectral_wire_options(runtime_options, executable)
@@ -269,25 +269,33 @@ class TelaImage(TelaRuntimeNode):
                          video_vae=video_path, steps=steps, sampler=sampler, vram_budget=vram_budget,
                          extra_loras=tuple(lora_stack or ()), plato_key=key_path)
             try:
-                # The V2 wrapper always passes runtime_options (an empty dict when no Tela Runtime Settings
-                # is chained); Model Residency then defaults to Automatic as for the video samplers. The
-                # original Tela Image node passes None and keeps the CLI.
-                native = runtime_options is not None and render_still_natively(
-                    executable, work, output, settings, pictures, prompt, width, height, seed, model)
-                if not native:
-                    prompt_file = work / "prompt.txt"
-                    prompt_file.write_text(prompt, encoding="utf-8")
-                    command = image_command(
-                        executable=executable, prompt_file=prompt_file.relative_to(task), output=Path(output.name),
-                        width=width, height=height, seed=seed, **model,
-                        reference_images=[picture.relative_to(task) for picture in pictures],
-                        runtime_args=runtime_args(settings, h3=True, work=work),
-                    )
-                    prepare_vram_for_subprocess(model_management, **vram_handoff(settings, vram_budget))
-                    run_output_process(
-                        command, output, model_management.throw_exception_if_processing_interrupted,
-                        "a rendered still", env=tela_subprocess_env(executable), cwd=task,
-                    )
+                def attempt(plan):
+                    # The V2 wrapper always passes runtime_options (an empty dict when no Tela Runtime Settings
+                    # is chained); Model Residency then defaults to Automatic as for the video samplers. The
+                    # original Tela Image node passes None and keeps the CLI. A retry after running out of
+                    # memory applies its tighter plan to the settings and the model budget on both transports.
+                    planned = plan.settings_for(settings)
+                    planned_model = {**model, "vram_budget": plan.vram_budget}
+                    native = runtime_options is not None and render_still_natively(
+                        executable, work, output, planned, pictures, prompt, width, height, seed, planned_model)
+                    if not native:
+                        prompt_file = work / "prompt.txt"
+                        prompt_file.write_text(prompt, encoding="utf-8")
+                        command = image_command(
+                            executable=executable, prompt_file=prompt_file.relative_to(task), output=Path(output.name),
+                            width=width, height=height, seed=seed, **planned_model,
+                            reference_images=[picture.relative_to(task) for picture in pictures],
+                            runtime_args=runtime_args(planned, h3=True, work=work),
+                        )
+                        prepare_vram_for_subprocess(model_management, **vram_handoff(planned, plan.vram_budget))
+                        run_output_process(
+                            command, output, model_management.throw_exception_if_processing_interrupted,
+                            "a rendered still", env=tela_subprocess_env(executable), cwd=task,
+                        )
+
+                run_with_memory_retry(attempt, MemoryPlan.from_settings(settings, vram_budget),
+                                      enabled=retry_on_oom(runtime_options), model_management=model_management,
+                                      log_path=output.with_suffix(".log"), description="a rendered still")
             except BaseException:
                 output.unlink(missing_ok=True)
                 raise

@@ -9,8 +9,9 @@ from comfy_api.latest import InputImpl, Types, io
 from PIL import Image
 
 from .backend import (
-    MAX_REFERENCE_IMAGES, LoRA, Weights, allocate_comfy_task_directory, find_executable,
-    prepare_vram_for_subprocess, render_command, run_render, runtime_cache_key, temporary_inputs, validate_reference_inputs,
+    MAX_REFERENCE_IMAGES, LoRA, Weights, allocate_comfy_task_directory, apply_memory_plan, find_executable,
+    memory_plan_from_command, prepare_vram_for_subprocess, render_command, run_render, run_with_memory_retry,
+    runtime_cache_key, temporary_inputs, validate_reference_inputs,
 )
 
 
@@ -343,11 +344,16 @@ class TelaRender(TelaRuntimeNode):
                 reference_audio=sound.relative_to(task) if sound else None,
                 extra_loras=tuple(lora_stack or ()),
             )
-            # The V1 node has no Keep ComfyUI Models switch, so this stays a full unload.
-            prepare_vram_for_subprocess(model_management, vram_budget=vram_budget)
-            try:
-                run_render(command, output, model_management.throw_exception_if_processing_interrupted, cwd=task)
-            except BaseException:
-                output.unlink(missing_ok=True)
-                raise
+            def attempt(plan):
+                # The V1 node has no Keep ComfyUI Models switch, so this stays a full unload.
+                prepare_vram_for_subprocess(model_management, vram_budget=plan.vram_budget)
+                try:
+                    run_render(apply_memory_plan(command, plan), output,
+                               model_management.throw_exception_if_processing_interrupted, cwd=task)
+                except BaseException:
+                    output.unlink(missing_ok=True)
+                    raise
+
+            run_with_memory_retry(attempt, memory_plan_from_command(command), model_management=model_management,
+                                  log_path=output.with_suffix(".log"), description="an MP4")
         return io.NodeOutput(InputImpl.VideoFromFile(output))

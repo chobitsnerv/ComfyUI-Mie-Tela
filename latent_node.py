@@ -12,10 +12,10 @@ from comfy import model_management
 from comfy_api.latest import io
 
 from .backend import (
-    H3_FPS, LoRA, PreviewMedia, allocate_comfy_task_directory, check_cfg_negative_prompt, executable_features,
+    H3_FPS, LoRA, MemoryPlan, PreviewMedia, allocate_comfy_task_directory, check_cfg_negative_prompt, executable_features,
     find_executable, find_h3_library,
     make_comfy_progress_callback, manual_runtime_identity, prepare_vram_for_subprocess, reference_frame_indices,
-    run_output_process, runtime_root, tela_subprocess_env,
+    run_output_process, run_with_memory_retry, runtime_root, tela_subprocess_env,
     spectral_wire_options, temporary_inputs, validate_guide_frames, validate_reference_inputs,
 )
 from .install import runtime_features
@@ -137,7 +137,8 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
                     audio_shift=AUDIO_SHIFT, audio_refs=(), live_preview=False, preview_settings=None,
                     window_settings=None, strict_runtime_options=False, pins=(), refmods=(),
                     residency_policy=AUTOMATIC, native_upscale=None, return_audio_latent=False, host_options=None,
-                    cfg=1.0, negative_prompt="", include_guide_audio=True, keep_comfy_models=False):
+                    cfg=1.0, negative_prompt="", include_guide_audio=True, keep_comfy_models=False,
+                    retry_on_oom=True):
     executable = find_executable()
     if native_upscale:
         features = executable_features(executable)
@@ -201,7 +202,8 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
         first_frame = save_reference(first, work / "first.png")
         last_frame = save_reference(last, work / "last.png")
         checkpoint_path = Path(folder_paths.get_full_path_or_raise("diffusion_models", checkpoint)).resolve()
-        config.write_text(json.dumps({
+        wired_host_options = spectral_wire_options(host_options, executable)
+        job = {
             "library": str(library),
             "tokenizer": str(tokenizer),
             "checkpoint": str(checkpoint_path),
@@ -216,7 +218,7 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
             "references": [str(path) for path in references],
             "prompt": prompt, "width": width, "height": height, "frames": frames,
             "seed": seed, "vram_budget": vram_budget, "preview": preview,
-            "host_options": spectral_wire_options(host_options, executable),
+            "host_options": wired_host_options,
             "vae_tileshare": vae_tileshare,
             "force_single_pass": force_single_pass,
             "window_settings": window_settings,
@@ -230,22 +232,40 @@ def generate_latent(checkpoint, prompt, geometry, seed, vram_budget, sampler, kn
             "spark": spark,
             "progress_file": str(progress_file),
             **media,
-        }), encoding="utf-8")
+        }
         worker = Path(__file__).resolve().with_name("latent_worker.py")
         try:
             description = "a native H3 latent with Force Single Pass enabled" if force_single_pass else "a native H3 latent"
-            progress = dict(progress_file=progress_file, preview_file=preview_file,
-                            on_progress=make_comfy_progress_callback(settings["size"] != PREVIEW_DEFAULTS["size"]),
-                            on_media=preview_media.show if preview_media else None)
-            handoff = dict(vram_budget=vram_budget, keep_comfy_models=keep_comfy_models)
-            if not try_resident_task(executable, library, config, output, model_management, description,
-                                     residency_policy=residency_policy, **handoff, **progress):
-                prepare_vram_for_subprocess(model_management, **handoff)
-                run_output_process(
-                    [sys.executable, str(worker), str(config), str(output)], output,
-                    model_management.throw_exception_if_processing_interrupted, description,
-                    env=tela_subprocess_env(executable, library=library), cwd=work, **progress,
-                )
+            plan = MemoryPlan(vram_budget=vram_budget or "auto",
+                              preload_codecs=wired_host_options.get("preload-codecs", "default"),
+                              live_preview=bool(preview_config), keep_comfy_models=keep_comfy_models)
+
+            def attempt(plan):
+                # A retry rewrites the job: tighter budget, codec preloading as planned, previews off.
+                host = {key: value for key, value in wired_host_options.items() if key != "preload-codecs"}
+                if plan.preload_codecs != "default":
+                    host["preload-codecs"] = plan.preload_codecs
+                job.update(vram_budget=plan.vram_budget, host_options=host)
+                if plan.live_preview and preview_config:
+                    job["live_preview"] = preview_config
+                else:
+                    job.pop("live_preview", None)
+                config.write_text(json.dumps(job), encoding="utf-8")
+                progress = dict(progress_file=progress_file, preview_file=preview_file if plan.live_preview else None,
+                                on_progress=make_comfy_progress_callback(settings["size"] != PREVIEW_DEFAULTS["size"]),
+                                on_media=preview_media.show if preview_media and plan.live_preview else None)
+                handoff = dict(vram_budget=plan.vram_budget, keep_comfy_models=plan.keep_comfy_models)
+                if not try_resident_task(executable, library, config, output, model_management, description,
+                                         residency_policy=residency_policy, **handoff, **progress):
+                    prepare_vram_for_subprocess(model_management, **handoff)
+                    run_output_process(
+                        [sys.executable, str(worker), str(config), str(output)], output,
+                        model_management.throw_exception_if_processing_interrupted, description,
+                        env=tela_subprocess_env(executable, library=library), cwd=work, **progress,
+                    )
+
+            run_with_memory_retry(attempt, plan, enabled=retry_on_oom, model_management=model_management,
+                                  log_path=output.with_suffix(".log"), description=description)
             with np.load(output, allow_pickle=False) as data:
                 latent = {"samples": torch.from_numpy(data["latent"]).unsqueeze(0)}
                 if "audio_latent" in data:

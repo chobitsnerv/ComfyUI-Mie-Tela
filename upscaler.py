@@ -8,7 +8,7 @@ import torch
 from comfy_api.latest import io
 
 from .backend import allocate_comfy_task_directory, temporary_inputs
-from .cli_media import SELECT, keep_comfy_models, run_cli, runtime_args, video_output, video_source
+from .cli_media import SELECT, keep_comfy_models, retry_on_oom, run_cli, runtime_args, video_output, video_source
 from .image_node import load_still
 from .nodes import TelaRuntimeNode, save_reference
 
@@ -197,7 +197,8 @@ def _runtime(vram_budget, runtime_options):
 
 
 def _handoff(vram_budget, runtime_options):
-    return dict(vram_budget=vram_budget, keep_comfy_models=keep_comfy_models(runtime_options))
+    return dict(vram_budget=vram_budget, keep_comfy_models=keep_comfy_models(runtime_options),
+                retry_on_oom=retry_on_oom(runtime_options))
 
 
 class TelaImageUpscaler(TelaRuntimeNode):

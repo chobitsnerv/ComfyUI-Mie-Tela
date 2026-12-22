@@ -94,6 +94,8 @@ def runtime_values(settings):
             raise ValueError("Choose default or a GPU limit of 10–100%.")
     if "keep_comfy_models" in values and type(values["keep_comfy_models"]) is not bool:
         raise ValueError("Keep ComfyUI Models must be true or false.")
+    if "retry_on_oom" in values and type(values["retry_on_oom"]) is not bool:
+        raise ValueError("Retry After Out Of Memory must be true or false.")
     return values
 
 
@@ -174,6 +176,13 @@ class TelaRuntimeSettingsV2(ResidencyPolicyInput, io.ComfyNode):
                                      "resident H3 worker is parked only if that leaves ComfyUI short, and it keeps "
                                      "its host memory while parked. Off, or an auto budget, unloads every ComfyUI "
                                      "model as before."),
+            io.Boolean.Input("retry_on_oom", display_name="Retry After Out Of Memory", default=True,
+                             optional=True, socketless=True, advanced=True,
+                             tooltip="When Tela reports that VRAM or host RAM ran out, run the job once more with "
+                                     "every ComfyUI model unloaded and live previews off. After a VRAM failure the "
+                                     "VRAM Budget drops by 512 MiB (auto becomes the free VRAM minus 512 MiB), which "
+                                     "can make Tela window the clip; after a host RAM failure Preload Codecs turns "
+                                     "off instead. Off fails at once."),
         ])
 
     @classmethod
