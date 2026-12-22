@@ -1,11 +1,14 @@
 import { app } from "../../scripts/app.js";
 
 const viggle = new Set(["MieTelaViggleRemake", "MieTelaViggleRemakeV2"]);
+// Nodes with the Viggle size controls (Megapixels, Match Source, Custom, Tela Default) and no legacy size field.
+const sized = new Set(["MieTelaDubVideo"]);
 const modes = new Set(["Megapixels", "Match Source", "Custom"]);
 
 // Keep every published input in place. Only change which widgets are visible.
 // Removing and recreating size inputs can disconnect the following Autogrow group.
-function setupSize(node, isViggle) {
+function setupSize(node, kind) {
+    const isViggle = kind === "viggle";
     const field = name => node.widgets?.find(w => w.name === name);
     const mode = field("size_mode");
     if (!mode) return;
@@ -15,9 +18,9 @@ function setupSize(node, isViggle) {
         if (isViggle) {
             field("size").hidden = !legacy;
             mode.hidden = legacy;
-            field("megapixels").hidden = legacy || mode.value !== "Megapixels";
         }
-        const dimensions = !legacy && mode.value === (isViggle ? "Custom" : "custom");
+        if (kind !== "ideogram") field("megapixels").hidden = legacy || mode.value !== "Megapixels";
+        const dimensions = !legacy && mode.value === (kind === "ideogram" ? "custom" : "Custom");
         for (const key of ["width", "height"]) field(key).hidden = !dimensions;
         node.setSize([node.size[0], node.computeSize()[1]]);
         node.setDirtyCanvas(true, true);
@@ -92,12 +95,13 @@ app.registerExtension({
         }
     },
     beforeRegisterNodeDef(nodeType, nodeData) {
-        const isViggle = viggle.has(nodeData.name);
-        if (!isViggle && nodeData.name !== "MieTelaIdeogramImageV2") return;
+        const kind = viggle.has(nodeData.name) ? "viggle" : sized.has(nodeData.name) ? "sized"
+            : nodeData.name === "MieTelaIdeogramImageV2" ? "ideogram" : null;
+        if (!kind) return;
         const created = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function (...args) {
             const result = created?.apply(this, args);
-            setupSize(this, isViggle);
+            setupSize(this, kind);
             return result;
         };
     },

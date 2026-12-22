@@ -230,7 +230,38 @@ def video_source(video, work):
     return target
 
 
-def video_output(path):
+def video_file(path):
     from comfy_api.latest import InputImpl
 
-    return io.NodeOutput(InputImpl.VideoFromFile(str(path)))
+    return InputImpl.VideoFromFile(str(path))
+
+
+def video_output(path):
+    return io.NodeOutput(video_file(path))
+
+
+def audio_track(path):
+    """The first soundtrack of a video file as ComfyUI AUDIO: a float32 waveform [1, channels, samples] and its rate.
+
+    Planar float output at the stream's own rate; mono stays mono, anything wider is folded to stereo."""
+    import av
+    import numpy as np
+    import torch
+
+    with av.open(str(path)) as container:
+        if not container.streams.audio:
+            raise RuntimeError(f"{Path(path).name} has no audio track.")
+        stream = container.streams.audio[0]
+        context = stream.codec_context
+        rate = int(context.rate)
+        layout = "mono" if context.layout.nb_channels == 1 else "stereo"
+        resampler = av.AudioResampler(format="fltp", layout=layout, rate=rate)
+        chunks = []
+        for frame in container.decode(stream):
+            model_management.throw_exception_if_processing_interrupted()
+            chunks.extend(out.to_ndarray() for out in resampler.resample(frame))
+        chunks.extend(out.to_ndarray() for out in resampler.resample(None))
+    channels = 1 if layout == "mono" else 2
+    samples = np.concatenate(chunks, axis=1) if chunks else np.zeros((channels, 0), dtype=np.float32)
+    return {"waveform": torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32)).unsqueeze(0),
+            "sample_rate": rate}

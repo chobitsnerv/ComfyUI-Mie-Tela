@@ -28,14 +28,15 @@ def viggle_size_inputs():
     ]
 
 
-def viggle_size(video, size_mode):
+def viggle_size(video, size_mode, label="Viggle"):
+    """The --size text for a node with the Viggle size controls; label names the node in error messages."""
     mode = size_mode["size_mode"]
     if mode == "Tela Default":
         return ""
     if mode == "Megapixels":
         mp = size_mode["megapixels"]
         if not math.isfinite(mp) or not 0.01 <= mp <= 16:
-            raise ValueError("Viggle Megapixels must be between 0.01 and 16.")
+            raise ValueError(f"{label} Megapixels must be between 0.01 and 16.")
         return f"{mp:g}mp"
     if mode == "Match Source":
         width, height = video.get_dimensions()
@@ -45,9 +46,9 @@ def viggle_size(video, size_mode):
     elif mode == "Custom":
         width, height = size_mode["width"], size_mode["height"]
         if any(type(n) is not int or not 32 <= n <= 8192 or n % 32 for n in (width, height)):
-            raise ValueError("Viggle Width and Height must be multiples of 32 from 32 to 8192.")
+            raise ValueError(f"{label} Width and Height must be multiples of 32 from 32 to 8192.")
     else:
-        raise ValueError(f"Unknown Viggle size mode: {mode}")
+        raise ValueError(f"Unknown {label} size mode: {mode}")
     return f"{width}x{height}"
 
 
