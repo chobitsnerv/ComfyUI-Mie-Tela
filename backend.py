@@ -148,7 +148,9 @@ def prepare_vram_for_subprocess(model_management, *, device=None, vram_budget=No
     if device is not None:
         loaded = getattr(model_management, "loaded_models", None)
         if callable(loaded) and not loaded():
-            # Consecutive native steps have no ComfyUI models to unload.
+            # Consecutive native steps have no ComfyUI models to unload. A text encoder of the previous workflow may be
+            # off the list too, while reference cycles between its layers keep its VRAM until Python collects them.
+            gc.collect()
             model_management.soft_empty_cache()
             return
     budget = vram_budget_bytes(vram_budget) if keep_comfy_models else None
