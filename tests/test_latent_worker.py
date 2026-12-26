@@ -1,5 +1,6 @@
 from contextlib import ExitStack
 import json
+import locale
 import os
 import pathlib
 import sys
@@ -262,6 +263,17 @@ class TelaLatentTest(unittest.TestCase):
             buf.fill(1)
             self.assertTrue(np.array_equal(latent_worker.generated_audio_latent(lib, None, 65), buf))
         self.assertIsNone(latent_worker.generated_audio_latent(object(), None, 65))
+
+    @unittest.skipUnless(os.name == "nt", "Only Windows has code pages for paths")
+    def test_unified_library_switches_narrow_paths_to_utf8(self):
+        self.addCleanup(locale.setlocale, locale.LC_CTYPE, locale.setlocale(locale.LC_CTYPE))
+        # Tela's std::filesystem asks this function how to convert a path.
+        code_page = getattr(latent_worker.c.CDLL("ucrtbase"), "___lc_codepage_func")
+        for symbol, expected in (("h3_abi_version", 1252), ("tela_abi_version", 65001)):
+            with self.subTest(symbol=symbol), patch.object(latent_worker.c, "CDLL", return_value=Mock(spec=[symbol])):
+                locale.setlocale(locale.LC_CTYPE, "English_United States.1252")
+                latent_worker.load_engine_library("tela.dll")
+                self.assertEqual(code_page(), expected)
 
     def test_unified_paths_are_utf8_for_open_and_reset(self):
         session = latent_worker.EngineSession()

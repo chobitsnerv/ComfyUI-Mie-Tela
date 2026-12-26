@@ -1,10 +1,11 @@
 """Run Tela's H3 ABI in a separate process and transfer its native video latent or a rendered still."""
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from base64 import b64encode
 import ctypes as c
 from io import BytesIO
 import json
+import locale
 import math
 import os
 from pathlib import Path
@@ -691,7 +692,15 @@ class _TelaSymbols:
 
 def load_engine_library(path):
     library = c.CDLL(str(path))
-    return library if hasattr(library, "h3_abi_version") else _TelaSymbols(library)
+    if hasattr(library, "h3_abi_version"):
+        return library
+    if os.name == "nt":
+        # Unified Tela expects UTF-8 in narrow paths. tela.exe asks Windows for it in its manifest, python.exe does not.
+        # Without a language, it would use the system's. C++ libraries such as NumPy's cannot restore names like
+        # "Turkish_Türkiye.utf8" and leave the "C" locale behind.
+        with suppress(locale.Error):
+            locale.setlocale(locale.LC_CTYPE, "en_US.UTF-8")
+    return _TelaSymbols(library)
 
 
 def library_abi(library):
