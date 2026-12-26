@@ -228,6 +228,7 @@ class SegmentTest(unittest.TestCase):
         self.assertIs(pcm, self.track)
         self.assertIs(av["_mie_tela_pcm"], pcm)
         picture, sound = segment.split_latents(av)
+        self.assertIs(av["_mie_tela_pcm_latent"], sound)
         self.assertIs(v["samples"], picture)
         self.assertTrue(torch.all(picture[:, :, :7] == 3))
         self.assertTrue(torch.all(picture[:, :, 7:] < 3))
@@ -311,6 +312,25 @@ class SegmentTest(unittest.TestCase):
             self.assertEqual(replay["samples"]["noise_mask"].flatten().tolist(), [0]*12 + [1]*5)
             self.assertTrue(torch.all(segment.split_latents(replay["samples"])[0][:, :, :12] == 7))
 
+    def test_history_uses_the_attached_pcm_only_while_the_clip_ends_with_its_latent(self):
+        own, other = torch.rand(1, 32, 2, 93), torch.rand(1, 32, 2, 93)
+        track, decoded = ({"waveform": torch.rand(1, 2, 93 * 800), "sample_rate": 32000} for _ in range(2))
+        short = {**track, "waveform": track["waveform"][..., :70 * 800]}
+        decoder = SimpleNamespace(audio_sample_rate=32000, decode=lambda latent: decoded["waveform"].movedim(1, -1))
+        with patch.object(segment, "load_vae", return_value=decoder):
+            for name, pcm, sound, kept in (("untouched", track, own, True), ("rounded by a sampler", track, own + 1e-6, True),
+                                           ("start cut off", track, own[..., 20:], True),
+                                           ("another clip in front", track, torch.cat((other, own), -1), True),
+                                           ("end cut off", track, own[..., :73], False),
+                                           ("another clip behind", track, torch.cat((own, other), -1), False),
+                                           ("sound replaced", track, other, False),
+                                           ("kept audio shorter than the clip", short, own, False)):
+                with self.subTest(name):
+                    previous = {"_mie_tela_pcm": pcm, "_mie_tela_pcm_latent": own}
+                    history = segment.history_pcm(previous, sound, 39, "audio")
+                    source = track if kept else decoded
+                    self.assertTrue(torch.equal(history["waveform"], source["waveform"][..., -52000:]))
+
     def test_window_option_uses_explicit_milliseconds(self):
         with (patch.object(sampler, "generate_latent", return_value=({}, self.track, None)) as render,
               patch.object(sampler, "sampler_outputs")):
@@ -321,9 +341,8 @@ class SegmentTest(unittest.TestCase):
             self.assertIs(render.call_args.args[10], self.track)
 
     def test_audio_only_from_restored_av_uses_one_window_render(self):
-        decode = SimpleNamespace(vae_decode_audio=lambda vae, x: self.track)
-        with (patch.dict(sys.modules, {"comfy_extras.nodes_audio": decode}),
-              patch.object(segment, "load_vae", return_value=object()),
+        decoder = SimpleNamespace(audio_sample_rate=self.track["sample_rate"], decode=lambda x: self.track["waveform"].movedim(1, -1))
+        with (patch.object(segment, "load_vae", return_value=decoder),
               patch.object(segment, "audio_continuation_path", return_value="window"),
               patch.object(segment, "sample_h3", side_effect=self.fake) as sample):
             result = self.run_node(previous=latent(7), history_frames=22, continuation_mode="audio_only")

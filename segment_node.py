@@ -11,7 +11,8 @@ from .backend import H3_FPS
 from .nodes import AUDIO_VAE, TelaRuntimeNode
 from .refine_node import audio_continuation_path
 from .refine_request import (
-    AUDIO_SHIFT, VIDEO_SHIFT, h3_audio_steps, matches_audio_grid, silent_audio, split_latents, video_geometry,
+    AUDIO_SHIFT, H3_AUDIO_LATENT_HZ, VIDEO_SHIFT, h3_audio_steps, matches_audio_grid, silent_audio, split_latents,
+    video_geometry,
 )
 from .sampler_node import load_vae, ordered_reference_audio, sample_h3
 from .sampler_v2 import (
@@ -89,11 +90,20 @@ def previous_sound(previous):
 
 def history_pcm(previous, sound, history_frames, audio_vae):
     # A direct AV link carries the original PCM. An archived AV pair may have only tensors.
-    track = previous.get("_mie_tela_pcm")
+    track, own = previous.get("_mie_tela_pcm"), previous.get("_mie_tela_pcm_latent")
+    if own is not None:
+        # Nodes that cut, join or replace a stream copy the PCM along. It fits only while it is as long as its own latent
+        # and the clip still ends with that latent.
+        steps = h3_audio_steps(history_frames)
+        length = track["waveform"].shape[-1] * H3_AUDIO_LATENT_HZ / track["sample_rate"]
+        own_end, end = own[..., -steps:], sound[..., -steps:].to(own)
+        if abs(length - own.shape[-1]) > 1 or own_end.shape != end.shape or not torch.allclose(own_end, end, atol=1e-4):
+            track = None
     if track is None:
-        from comfy_extras.nodes_audio import vae_decode_audio
-
-        track = vae_decode_audio(load_vae(audio_vae, AUDIO_VAE), {"samples": sound})
+        # ComfyUI's audio helper would turn loud clips down. Keep the decoder's gain, which matches Tela's PCM.
+        decoder = load_vae(audio_vae, AUDIO_VAE)
+        rate = getattr(decoder, "audio_sample_rate_output", getattr(decoder, "audio_sample_rate", 32000))
+        track = {"waveform": decoder.decode(sound).movedim(-1, 1), "sample_rate": rate}
     rate = int(track["sample_rate"])
     wave = track["waveform"]
     count = round(history_frames * rate / H3_FPS)
@@ -279,7 +289,7 @@ def sample_segment(model, mode, prompt, samples, start_from, sampler, steps, den
         video, av = _anchor_tail(video, av, reference, history, anchor_strength)
     logger.info("Tela segment V1 | %s | %s | seed %s | frames %s | history %s | render_calls %s",
                 mode, start_from, seed, frames, history_frames, calls)
-    return video, audio, {**av, "_mie_tela_pcm": audio}, calls
+    return video, audio, {**av, "_mie_tela_pcm": audio, "_mie_tela_pcm_latent": split_latents(av)[1]}, calls
 
 
 class TelaContinuationSettings(io.ComfyNode):

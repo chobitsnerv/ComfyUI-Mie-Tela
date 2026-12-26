@@ -59,7 +59,7 @@ Tela v0.5.20、v0.5.22 或更新版本的单次续接使用 `audio=generate` 和
 
 **旧版编号（省略 `include_guide_audio`）。** 原生生成和支持多声样的 Replay 共用编号规则。按插口顺序跳过未接入的声样。仅一份独立声样会替代视频伴音，使用 `<Audio 1>`。若有两份及以上独立声样且参考视频带伴音，伴音占 `<Audio 1>`，第一份声样从 `<Audio 2>` 开始。没有视频伴音时，声样从 `<Audio 1>` 开始。历史音轨不占参考编号。旧版若为 Replay 单独减过一，请移除该偏移。普通独立二采同样接受多份独立声样，编号规则相同。
 
-Tela v0.5.19 使用普通渲染的局部音频锁定。39 帧对应 1.625 秒、65 个音频时间步、12 个视频时间步。先传入前一段最后 52,000 个 32 kHz 采样点并指定 `audio=forced:0ms-1625ms`，取回整段 PCM。音画续接再按视频遮罩回放，保留这条 PCM。直接连接时 AV 的内部元数据可复用原波形。仅保存两路张量的旧存档会先用 Audio VAE 解码，波形可能有损。B 段不能同时使用 Keep Audio 或额外独立音频参考。音画续接指定不同的 `continuation_model` 时，即使使用 v0.5.20、v0.5.22 或更新版本也保留此路径，确保两套模型分别生效。
+Tela v0.5.19 使用普通渲染的局部音频锁定。39 帧对应 1.625 秒、65 个音频时间步、12 个视频时间步。先传入前一段最后 52,000 个 32 kHz 采样点并指定 `audio=forced:0ms-1625ms`，取回整段 PCM。音画续接再按视频遮罩回放，保留这条 PCM。直接连接时 AV 的内部元数据可复用原波形。仅保存两路张量的旧存档，以及结尾的声音被剪掉、接长或换掉的 AV，会先用 Audio VAE 解码，波形可能有损。B 段不能同时使用 Keep Audio 或额外独立音频参考。音画续接指定不同的 `continuation_model` 时，即使使用 v0.5.20、v0.5.22 或更新版本也保留此路径，确保两套模型分别生效。
 
 首段和硬切不传 previous，history_frames 为 0，模式保持默认。二采传原始音轨和本段放大 AV，沿用一采的续接模式。`audio_only` 直接细化当前段画面，组装时画面单独解码，裁掉本段开头的重叠时长后硬切。其余续接模式只锁定画面前缀，可以按时间轴拼接去重后的视频 latent。音频按同一剪点去重。90 帧接 90 帧、重叠 39 帧应交付 141 帧。
 
@@ -101,7 +101,7 @@ second = graph.node("MieTelaSegmentSamplerV1", "refine_A",
 |---:|---|---|
 | 0 | `video_latent` | LATENT 的 samples 为 `[1,24,T,H/16,W/16]`。原始帧数 F，`T = 2 + 5 × ((F - 5) // 17)`。 |
 | 1 | `audio` | 未裁切 AUDIO，含 `waveform [1,C,N]` 和整数 `sample_rate`。二采传入 original_audio 时原样返回。 |
-| 2 | `av_latent` | LATENT 的 samples 为 ComfyUI NestedTensor，依次为视频张量和 `[1,32,2,F*5//3]` 音频张量。视频和 0 号输出共享数据。 |
+| 2 | `av_latent` | LATENT 的 samples 为 ComfyUI NestedTensor，依次为视频张量和 `[1,32,2,round(F*5/3)]` 音频张量。视频和 0 号输出共享数据。 |
 | 3 | `render_calls` | 本次结果创建时的采样调用数，denoise 为 0 且无自定义 sigmas 时为 0。ComfyUI 命中缓存后会复用旧值，本次新增调用数须结合执行事件判断。 |
 
 检查点保存未裁切的两路张量、原始 PCM 和采样率。可从 `av_latent["samples"].tensors` 分取两路，恢复时用 `{"samples": NestedTensor((video, audio_latent))}`。同时记录帧数、画布、历史、模型与素材指纹。不要把重叠头部、已裁切音轨或前段遮罩重复带入下一阶段。
