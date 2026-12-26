@@ -313,6 +313,20 @@ class RuntimeGateTests(unittest.TestCase):
             command = run.call_args.args[0]
             self.assertEqual(command[command.index("--spectral") + 1], "on:0.5")
 
+    def test_refvsr_video_keeps_the_default_preset_of_tela_out(self):
+        # Tela applies it by itself when the checkpoint has its name and nothing resets the LoRA list.
+        options = ref.TelaRefVSRSettings.execute("up.safetensors").args[0]
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(media.folder_paths, "get_full_path_or_raise", side_effect=lambda kind, name: f"{kind}/{name}"), \
+                patch.object(ref, "allocate_comfy_task_directory", return_value=Path(folder)), \
+                patch.object(ref, "upright_video_source", return_value=Path(folder) / "source.mp4"), \
+                patch.object(ref, "video_output"), patch.object(ref, "run_cli") as run:
+            for stack, expected in ((None, ["none"]), ((backend.LoRA(Path("taomate"), 1.),), ["none", "taomate:1:branch"])):
+                model = v2.TelaH3Models.execute("ckpt", "enc", "vae", "avae", lora_stack=stack).args[0]
+                ref.TelaRefVSRVideo.execute(model, options, object(), "prompt", 7)
+                args = run.call_args.args[1]
+                self.assertEqual([b for a, b in zip(args, args[1:]) if a == "--lora"], expected)
+
 
 class ProgressBandTests(unittest.TestCase):
     def test_banded_units(self):
