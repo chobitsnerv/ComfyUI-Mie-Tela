@@ -986,7 +986,7 @@ The [Plato Key example](example_workflows/Tela%20FL2VA%20Plato%20Key%20V2.json) 
 
 To reproduce the small-encoder refinement example, select the unquantized, single-file **Qwen3-VL-2B-Instruct** and its **2B Ridge** key in both stages. You can also choose each stage's pair independently. For a 32B stage, leave its key at `none`.
 
-- **Native generation** uses Tela v0.5.25 or newer for FL2VA, Ref2VA, native upscaling, H3 Image V2 and the first segment. Tela loads the key and encoder.
+- **Native generation** uses Tela v0.5.25 or newer for FL2VA, Ref2VA, native upscaling, RefVSR Video, H3 Image V2 and the first segment. Tela loads the key and encoder.
 - **Replay** uses ComfyUI's H3 tokenizer and vision encoder. The plugin projects the last hidden states once, before building the request. Picture and video tokens use the key's vision projection when present. Audio references keep their numbered labels. Replay accepts unquantized single-file Qwen3-VL donors (2B, 4B or 8B). Tela-specific quantized donors such as INT8 ConvRot only work on the native path. An incompatible pair stops the job without switching to 32B.
 
 Verified FL2VA on Windows V9 with an RTX 5080 and Tela v0.5.25 cu128 using the official single-file 2B model, `qwen3vl_4b_int8_convrot.safetensors` and `qwen3vl_8b_int8_convrot.safetensors`, each with its matching Ridge projection. The selectors use single files. Hugging Face shard directories were not tested.

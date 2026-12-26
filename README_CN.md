@@ -985,7 +985,7 @@ FL2VA 和 Ref2VA 节点都需在 **Text Encoder**、**Video VAE** 和 **Audio VA
 
 要复现小编码器二采示例，两阶段都选未量化的 **Qwen3-VL-2B-Instruct** 单文件和 **2B Ridge** 投影。也可以为每个阶段分别配对，使用 H3 32B 的阶段把 Plato Key 设为 `none`。
 
-- **原生生成**由 Tela v0.5.25 或更高版本加载编码器和投影，适用于 FL2VA、Ref2VA、原生放大、H3 Image V2 和 Segment 首段。
+- **原生生成**由 Tela v0.5.25 或更高版本加载编码器和投影，适用于 FL2VA、Ref2VA、原生放大、RefVSR Video、H3 Image V2 和 Segment 首段。
 - **回放（Replay）**沿用 ComfyUI 的 H3 分词与视觉编码。插件在构造请求前对最后一层输出做一次投影。投影文件中有视觉矩阵时，图片和视频标记使用该矩阵，声样保留原有编号。回放支持未量化的 Qwen3-VL 2B、4B、8B 单文件。INT8 ConvRot 等 Tela 专用量化小编码器仅适用于原生路径。配对不兼容时会报错，不会自动切换到 32B。
 
 在 Windows V9、RTX 5080、Tela v0.5.25 cu128 上，2B 官方单文件、`qwen3vl_4b_int8_convrot.safetensors` 和 `qwen3vl_8b_int8_convrot.safetensors` 均已配合各自的 Ridge 投影完成 FL2VA 生成。示例使用单文件编码器，未验证 Hugging Face 分片目录。

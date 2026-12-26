@@ -286,6 +286,19 @@ class RuntimeGateTests(unittest.TestCase):
             self.assertEqual(args[args.index("--seed") + 1], "7")
             self.assertEqual(args[args.index("--canvas") + 1], str(Path(folder) / "source.mp4"))
 
+    def test_refvsr_video_passes_the_plato_key(self):
+        options = ref.TelaRefVSRSettings.execute("up.safetensors").args[0]
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(media.folder_paths, "get_full_path_or_raise", side_effect=lambda kind, name: f"{kind}/{name}"), \
+                patch.object(ref, "allocate_comfy_task_directory", return_value=Path(folder)), \
+                patch.object(ref, "upright_video_source", return_value=Path(folder) / "source.mp4"), \
+                patch.object(ref, "video_output"), patch.object(ref, "run_cli") as run:
+            for key, expected in (("none", []), ("2b.safetensors", [("plato_keys", "2b.safetensors")])):
+                model = v2.TelaH3Models.execute("ckpt", "enc", "vae", "avae", plato_key=key).args[0]
+                ref.TelaRefVSRVideo.execute(model, options, object(), "prompt", 7)
+                args = run.call_args.args[1]
+                self.assertEqual([Path(b).parts[-2:] for a, b in zip(args, args[1:]) if a == "--plato-key"], expected)
+
     def test_cli_preserves_tela_error_and_does_not_retry(self):
         error = RuntimeError("original Tela diagnostic")
         with (tempfile.TemporaryDirectory() as folder, identity("0.5.26"),
