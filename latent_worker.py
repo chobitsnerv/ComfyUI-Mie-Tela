@@ -28,6 +28,8 @@ PREVIEW_DEFAULTS = {"interval": 1.0, "size": 256, "frames": 1, "fps": 12, "decod
 TAEH3_NAME = "taeh3.safetensors"
 NATIVE_TAEH3 = "TAEH3 Native"
 UPGRADE_TELA_HINT = "Open Tela Check Runtime and click Update Tela to install an approved runtime."
+# With this option Tela may drop the DiT to make room for the decode. Only tela_set loads it again.
+ONE_SHOT = "one-shot=on"
 
 
 class Picture(c.Structure):
@@ -891,7 +893,7 @@ class EngineSession:
             if not self.engine:
                 raise RuntimeError(native_error(self.library.h3_error(None)))
             print(f"tela_worker engine=open pid={os.getpid()}", file=sys.stderr, flush=True)
-        elif options != self.options:
+        elif options != self.options or ONE_SHOT in options:
             update = self.library.h3_set
             update.argtypes = [c.c_void_p, c.POINTER(c.c_char_p), c.c_int]
             update.restype = c.c_int

@@ -301,6 +301,20 @@ class TelaLatentTest(unittest.TestCase):
                              [b"reset", b"checkpoint=a", *(flag.encode() for flag in flags)])
         session.library.h3_open.assert_called_once()
 
+    def test_one_shot_configures_the_engine_before_every_render(self):
+        # Tela may have dropped the DiT for the last decode, and only tela_set loads it again.
+        for mode, updates in (("on", 2), ("off", 0)):
+            with self.subTest(mode=mode):
+                session = latent_worker.EngineSession()
+                session.library = Mock()
+                session.library.h3_open.return_value = 123
+                session.library.h3_set.return_value = 0
+                for _ in range(3):
+                    self.assertEqual(session.configure(["checkpoint=a", f"one-shot={mode}"]), 123)
+                session.library.h3_open.assert_called_once()
+                self.assertEqual([list(call.args[1]) for call in session.library.h3_set.call_args_list],
+                                 [[b"reset", b"checkpoint=a", b"one-shot=on"]] * updates)
+
     def test_replay_reports_the_steps_of_its_request(self):
         worker = latent_worker
         c = worker.c

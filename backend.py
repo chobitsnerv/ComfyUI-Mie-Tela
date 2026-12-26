@@ -141,8 +141,8 @@ def prepare_vram_for_subprocess(model_management, *, device=None, vram_budget=No
     this job needs (residency.ResidentWorker.is_warm: the same engine options apart from the
     per-render inputs, or the refine pass of a two-stage sampler on the same checkpoint, LoRAs and
     budgets): cudaMemGetInfo() does not count them as free, so only the headroom is requested then.
-    After a park, a checkpoint, LoRA or budget change, or a generation that follows a refine pass,
-    the whole budget is requested again.
+    After a park, a job with One Shot on, a checkpoint, LoRA or budget change, or a generation that
+    follows a refine pass, the whole budget is requested again.
     """
     model_management.throw_exception_if_processing_interrupted()
     if device is not None:

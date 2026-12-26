@@ -823,6 +823,12 @@ class ResidencyPolicyTest(unittest.TestCase):
         worker.released = True
         self.assertFalse(worker.is_warm(replay))
         self.assertFalse(worker.is_warm(generation))
+        # With One Shot on, Tela may have dropped the weights for the last decode: cold for the same job too.
+        worker.released = False
+        for mode, warm in (("off", True), ("on", False)):
+            worker.engine_key = generation._replace(full=(*generation.full, f"one-shot={mode}"))
+            self.assertIs(worker.is_warm(worker.engine_key), warm)
+            self.assertIs(worker.is_warm(replay), warm)
 
     def test_budgeted_handoff_parks_a_real_idle_worker_and_full_unload_closes_it(self):
         backend = load_plugin_module("backend")

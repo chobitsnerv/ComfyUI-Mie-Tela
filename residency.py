@@ -17,6 +17,7 @@ from time import monotonic, sleep, time
 from typing import NamedTuple
 
 from .install import runtime_features
+from .latent_worker import ONE_SHOT
 from .worker_job import attach_windows_job
 
 
@@ -59,9 +60,10 @@ class EngineKey(NamedTuple):
 
     kind is "generation", "pika", "still" or "replay". full is every option the worker hands to
     tela_open/tela_set except PER_RENDER_OPTIONS; EngineSession.configure() skips tela_set when it
-    repeats. weights is the WEIGHT_OPTIONS subset of full, which decides whether Tela keeps the
-    DiT weights across a tela_set: the scalar options sorted by name, since Tela compares them
-    field by field, then the lora= entries in order, since Tela compares the stacks index by index.
+    repeats, unless One Shot is on. weights is the WEIGHT_OPTIONS subset of full, which decides
+    whether Tela keeps the DiT weights across a tela_set: the scalar options sorted by name, since
+    Tela compares them field by field, then the lora= entries in order, since Tela compares the
+    stacks index by index.
     """
     kind: str
     full: tuple
@@ -206,7 +208,7 @@ class ResidentWorker:
             reason = "Tela is still busy" if isinstance(error, TimeoutError) else error
             logger.info("[Mie-Tela] Closing the worker %.1f s after Cancel: %s", monotonic() - started, reason)
             return False
-        # Tela applied the options of this job and loaded its weights before it stopped.
+        # Tela applied the options of this job and, except with One Shot on, loaded its weights before it stopped.
         self.released, self.engine_key = False, engine_key
         logger.info("[Mie-Tela] Cancelled the render in %.1f s. Worker pid=%s keeps its engine.",
                     monotonic() - started, self.process.pid)
@@ -345,7 +347,8 @@ class ResidentWorker:
     def is_warm(self, engine_key):
         """True when the live engine still holds the weights the job with this EngineKey needs.
 
-        A parked engine, a fresh process, a failed job or an unknown key never count. The same
+        A parked engine, a fresh process, a failed job or an unknown key never count, nor does a last
+        job with One Shot on: Tela may have dropped its weights for the decode. Otherwise the same
         engine options apart from the per-render inputs keep everything loaded. The refine pass of
         a two-stage sampler, a replay job, is warm on any job with the same checkpoint, LoRAs and
         budgets as well: Tela keeps the DiT weights across that tela_set (needs_weight_reload() in
@@ -355,7 +358,7 @@ class ResidentWorker:
         budget.
         """
         if (self.process is None or self.process.poll() is not None or self.released
-                or engine_key is None or self.engine_key is None):
+                or engine_key is None or self.engine_key is None or ONE_SHOT in self.engine_key.full):
             return False
         if engine_key.full == self.engine_key.full:
             return True
